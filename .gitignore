@@ -34,3 +34,4 @@ models/
 /Member 2/.env
 /Member 2/reports/
 .wrangler/
+.vercel
