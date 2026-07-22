@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
     ArrowRight,
     Check,
     ChevronRight,
     Cpu,
+    Download,
     HardDrive,
     KeyRound,
     MemoryStick,
@@ -32,7 +33,14 @@ function matchesCapability(model: MarketplaceModel, filter: string): boolean {
 function ModelDetail({ model, onClose }: { model: MarketplaceModel; onClose: () => void }) {
     const [checkoutState, setCheckoutState] = useState<"idle" | "loading" | "entitled">("idle");
     const [checkoutError, setCheckoutError] = useState<string | null>(null);
+    const [installState, setInstallState] = useState<"idle" | "installing" | "installed">("idle");
+    const [installMessage, setInstallMessage] = useState<string | null>(null);
     const closeButtonRef = useRef<HTMLButtonElement>(null);
+    const isDesktop = useSyncExternalStore(
+        () => () => undefined,
+        () => window.heliosDesktop?.isDesktop === true,
+        () => false,
+    );
 
     useEffect(() => {
         const previousOverflow = document.body.style.overflow;
@@ -49,6 +57,15 @@ function ModelDetail({ model, onClose }: { model: MarketplaceModel; onClose: () 
             previousFocus?.focus();
         };
     }, [onClose]);
+
+    useEffect(() => {
+        if (!isDesktop || !window.heliosDesktop) return;
+        return window.heliosDesktop.onModelStatus((status) => {
+            if (status.slug !== model.slug) return;
+            setInstallMessage(`${status.message} · ${status.progress}%`);
+            if (status.state === "installed") setInstallState("installed");
+        });
+    }, [isDesktop, model.slug]);
 
     async function startCheckout() {
         setCheckoutState("loading");
@@ -73,6 +90,20 @@ function ModelDetail({ model, onClose }: { model: MarketplaceModel; onClose: () 
             return;
         }
         setCheckoutState("entitled");
+    }
+
+    async function installInDesktop() {
+        if (!window.heliosDesktop) return;
+        setInstallState("installing");
+        setInstallMessage("Requesting a device-bound grant…");
+        try {
+            await window.heliosDesktop.installModel(model.slug);
+            setInstallState("installed");
+            setInstallMessage("Encrypted model installed in the local vault.");
+        } catch (error) {
+            setInstallState("idle");
+            setInstallMessage(error instanceof Error ? error.message : "The encrypted model could not be installed.");
+        }
     }
 
     return (
@@ -116,6 +147,12 @@ function ModelDetail({ model, onClose }: { model: MarketplaceModel; onClose: () 
                 {checkoutState === "loading" ? "Opening secure checkout…" : checkoutState === "entitled" ? "Entitlement active" : model.priceCents === 0 ? "Add to account" : "Purchase encrypted access"} <ArrowRight />
             </button>
             {checkoutError && <p className="form-message is-error">{checkoutError}</p>}
+            {isDesktop && (
+                <button className="detail-cta detail-cta-secondary" type="button" onClick={installInDesktop} disabled={installState !== "idle"}>
+                    <Download /> {installState === "installing" ? "Streaming ciphertext…" : installState === "installed" ? "Installed in secure vault" : "Install encrypted model"}
+                </button>
+            )}
+            {installMessage && <p className="desktop-install-status">{installMessage}</p>}
             <p className="detail-footnote">
                 Listing metadata is live. Artifact delivery activates only after quarantine review and a signed release.
             </p>

@@ -718,6 +718,35 @@ button.model-row:hover {
     width: 16px;
 }
 
+.detail-cta-secondary {
+    justify-content: flex-start;
+    gap: 10px;
+    margin-top: 10px;
+    border-color: #343432;
+    background: transparent;
+    color: var(--foreground);
+}
+
+.detail-cta-secondary:hover:not(:disabled) {
+    border-color: var(--foreground);
+    background: var(--foreground);
+    color: var(--background);
+}
+
+.detail-cta:disabled {
+    cursor: wait;
+    opacity: 0.58;
+}
+
+.desktop-install-status {
+    margin: 10px 0 0;
+    color: #777772;
+    font-size: 9px;
+    line-height: 1.6;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+}
+
 .detail-footnote {
     margin: 15px 0 0;
     color: #555552;
