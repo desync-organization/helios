@@ -1,0 +1,10 @@
+.git
+.next
+.venv
+node_modules
+models
+outputs
+Member 2
+member 3
+*.log
+.env*
