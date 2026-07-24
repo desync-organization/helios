@@ -13,5 +13,6 @@
         "noUncheckedIndexedAccess": true,
         "types": ["node"]
     },
-    "include": ["./**/*.ts"]
+    "include": ["./**/*.ts"],
+    "exclude": ["./renderer/**/*", "./copy-assets.ts"]
 }

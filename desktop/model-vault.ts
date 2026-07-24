@@ -10,11 +10,25 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { safeStorage, type Session } from "electron";
 import { createDecryptedModelStream, verifyEncryptedArchive } from "./archive.js";
-import type { DesktopModelStatus, InstalledDesktopModel } from "./contracts.js";
 
 const MAX_ARCHIVE_BYTES = 5 * 1024 ** 4 + 256 * 1024 ** 2;
 const GRANT_TIMEOUT_MS = 30_000;
 const DOWNLOAD_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+
+type InstalledDesktopModel = {
+    slug: string;
+    archiveId: string;
+    encryptedBytes: number;
+    plaintextBytes: number;
+    installedAt: string;
+};
+
+type VaultModelStatus = {
+    slug: string;
+    state: "downloading" | "verifying" | "installed";
+    progress: number;
+    message: string;
+};
 
 type DeviceIdentity = {
     version: 1;
@@ -46,7 +60,7 @@ type VaultOptions = {
     userDataPath: string;
     marketplaceOrigin: string;
     session: Session;
-    onStatus: (status: DesktopModelStatus) => void;
+    onStatus: (status: VaultModelStatus) => void;
 };
 
 function assertSlug(value: string): string {

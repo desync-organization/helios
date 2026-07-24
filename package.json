@@ -1,7 +1,7 @@
 {
   "name": "helios",
   "version": "0.1.0",
-  "description": "Secure marketplace and desktop vault for specialized small language models.",
+  "description": "Private on-device Helios and Hermes runtime for small language models.",
   "author": "Helios",
   "private": true,
   "main": "dist-electron/main.js",
@@ -21,7 +21,8 @@
     "demo:check": "bun run --cwd \"Member 2\" demo:check",
     "deploy:worker": "bun run --cwd \"Member 2\" deploy:worker",
     "test:marketplace": "bun test tests/marketplace",
-    "desktop:compile": "tsc -p desktop/tsconfig.json",
+    "desktop:assets": "bun build desktop/renderer/app.tsx --outfile dist-electron/renderer/app.js --target browser --format iife --minify && bun run desktop/copy-assets.ts",
+    "desktop:compile": "tsc -p desktop/tsconfig.json && tsc -p desktop/renderer/tsconfig.json && bun run desktop:assets",
     "desktop:dev": "bun run desktop:compile && electron .",
     "desktop:package": "bun run desktop:compile && electron-builder",
     "desktop:package:dir": "bun run desktop:compile && electron-builder --dir",
@@ -89,12 +90,15 @@
   ],
   "build": {
     "appId": "app.helios.slms",
-    "productName": "Helios SLM",
+    "productName": "Helios",
     "icon": "desktop/assets/icon.png",
     "electronLanguages": [
       "en-US"
     ],
     "asar": true,
+    "asarUnpack": [
+      "dist-electron/renderer/**/*"
+    ],
     "files": [
       "dist-electron/**/*",
       "package.json",
@@ -103,7 +107,7 @@
     "directories": {
       "output": "release"
     },
-    "artifactName": "Helios-SLM-${version}-${os}-${arch}.${ext}",
+    "artifactName": "Helios-${version}-${os}-${arch}.${ext}",
     "mac": {
       "category": "public.app-category.developer-tools",
       "hardenedRuntime": true,

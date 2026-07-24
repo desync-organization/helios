@@ -10,58 +10,48 @@ import {
     type IpcMainInvokeEvent,
     type WebContents,
 } from "electron";
-import { desktopIpc, type DesktopModelStatus } from "./contracts.js";
-import { ModelVault } from "./model-vault.js";
-
-const MARKETPLACE_ORIGIN = "https://helios-slms.vercel.app";
-const CONTENT_SECURITY_POLICY = [
-    "default-src 'self'",
-    "script-src 'self' 'unsafe-inline'",
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
-    "font-src 'self' data:",
-    "connect-src 'self' https://*.blob.vercel-storage.com",
-    "object-src 'none'",
-    "base-uri 'self'",
-    "frame-ancestors 'none'",
-    "frame-src 'none'",
-    "worker-src 'none'",
-].join("; ");
+import {
+    desktopIpc,
+    type DesktopModelStatus,
+    type HermesRequest,
+    type HermesStreamEvent,
+    type RuntimeLogEvent,
+    type RuntimeSnapshot,
+} from "./contracts.js";
+import { LocalHeliosRuntime } from "./local-runtime.js";
 
 let mainWindow: BrowserWindow | null = null;
-let modelVault: ModelVault | null = null;
+let localRuntime: LocalHeliosRuntime | null = null;
+let quitAfterShutdown = false;
+const ownsSingleInstanceLock = app.requestSingleInstanceLock();
 
 app.enableSandbox();
 
-function isMarketplaceUrl(rawUrl: string): boolean {
-    try {
-        const parsed = new URL(rawUrl);
-        return parsed.origin === MARKETPLACE_ORIGIN;
-    } catch {
-        return false;
-    }
-}
+if (!ownsSingleInstanceLock) app.quit();
 
-function isAllowedExternalUrl(rawUrl: string): boolean {
-    try {
-        const parsed = new URL(rawUrl);
-        return parsed.protocol === "https:"
-            && (parsed.hostname === "checkout.stripe.com" || parsed.hostname === "connect.stripe.com");
-    } catch {
-        return false;
-    }
+function sendToRenderer(channel: string, value: unknown): void {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+    mainWindow.webContents.send(channel, value);
 }
 
 function assertTrustedIpc(event: IpcMainInvokeEvent): void {
     const senderFrame = event.senderFrame;
-    if (!senderFrame || senderFrame.top !== senderFrame || !isMarketplaceUrl(senderFrame.url)) {
-        throw new Error("Desktop request rejected: untrusted renderer origin or frame.");
+    if (
+        !mainWindow
+        || mainWindow.isDestroyed()
+        || !senderFrame
+        || senderFrame.top !== senderFrame
+        || event.sender !== mainWindow.webContents
+        || !senderFrame.url.startsWith("file://")
+        || senderFrame.url !== mainWindow.webContents.getURL()
+    ) {
+        throw new Error("Desktop request rejected: untrusted local renderer.");
     }
 }
 
-function sendStatus(status: DesktopModelStatus): void {
-    if (!mainWindow || mainWindow.isDestroyed() || !isMarketplaceUrl(mainWindow.webContents.getURL())) return;
-    mainWindow.webContents.send(desktopIpc.modelStatus, status);
+function requireRuntime(): LocalHeliosRuntime {
+    if (!localRuntime) throw new Error("The local Helios runtime is unavailable.");
+    return localRuntime;
 }
 
 function configureSession(): void {
@@ -69,41 +59,73 @@ function configureSession(): void {
     electronSession.setPermissionCheckHandler(() => false);
     electronSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
     electronSession.on("will-download", (event) => event.preventDefault());
-    electronSession.webRequest.onHeadersReceived(
-        { urls: [`${MARKETPLACE_ORIGIN}/*`] },
-        (details, callback) => {
-            const responseHeaders = { ...details.responseHeaders };
-            for (const key of Object.keys(responseHeaders)) {
-                if (key.toLowerCase() === "content-security-policy") delete responseHeaders[key];
-            }
-            responseHeaders["Content-Security-Policy"] = [CONTENT_SECURITY_POLICY];
-            callback({ responseHeaders });
-        },
-    );
 }
 
 function hardenWebContents(webContents: WebContents): void {
     webContents.on("will-attach-webview", (event) => event.preventDefault());
-    webContents.on("will-navigate", (event, destination) => {
-        if (isMarketplaceUrl(destination)) return;
-        event.preventDefault();
-        if (isAllowedExternalUrl(destination)) void shell.openExternal(destination);
+    webContents.on("will-navigate", (event) => event.preventDefault());
+    webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+}
+
+function registerIpc(): void {
+    ipcMain.handle(desktopIpc.getRuntimeSnapshot, async (event) => {
+        assertTrustedIpc(event);
+        return requireRuntime().snapshot();
     });
-    webContents.setWindowOpenHandler(({ url }) => {
-        if (isAllowedExternalUrl(url)) void shell.openExternal(url);
-        return { action: "deny" };
+    ipcMain.handle(desktopIpc.downloadModel, async (event, modelId: unknown) => {
+        assertTrustedIpc(event);
+        return requireRuntime().downloadModel(String(modelId));
+    });
+    ipcMain.handle(desktopIpc.importOllamaModel, async (event, modelId: unknown) => {
+        assertTrustedIpc(event);
+        return requireRuntime().importOllamaModel(String(modelId));
+    });
+    ipcMain.handle(desktopIpc.startModel, async (event, modelId: unknown) => {
+        assertTrustedIpc(event);
+        return requireRuntime().startModel(String(modelId));
+    });
+    ipcMain.handle(desktopIpc.startAllServices, async (event) => {
+        assertTrustedIpc(event);
+        return requireRuntime().startAllServices();
+    });
+    ipcMain.handle(desktopIpc.stopModel, async (event) => {
+        assertTrustedIpc(event);
+        return requireRuntime().stopModel();
+    });
+    ipcMain.handle(desktopIpc.runHermes, async (event, request: unknown) => {
+        assertTrustedIpc(event);
+        await requireRuntime().runHermes(request as HermesRequest);
+    });
+    ipcMain.handle(desktopIpc.cancelHermes, async (event, requestId: unknown) => {
+        assertTrustedIpc(event);
+        requireRuntime().cancelHermes(String(requestId));
+    });
+    ipcMain.handle(desktopIpc.openModelsFolder, async (event) => {
+        assertTrustedIpc(event);
+        const error = await shell.openPath(requireRuntime().getModelsPath());
+        if (error) throw new Error(error);
+    });
+    ipcMain.handle(desktopIpc.openWorkspaceFolder, async (event) => {
+        assertTrustedIpc(event);
+        const error = await shell.openPath(requireRuntime().getWorkspacePath());
+        if (error) throw new Error(error);
     });
 }
 
 async function createWindow(): Promise<void> {
+    const rendererPath = app.isPackaged
+        ? path.join(process.resourcesPath, "app.asar.unpacked", "dist-electron", "renderer", "index.html")
+        : path.join(__dirname, "renderer", "index.html");
     mainWindow = new BrowserWindow({
-        width: 1440,
-        height: 940,
-        minWidth: 980,
-        minHeight: 680,
+        width: 1480,
+        height: 960,
+        minWidth: 1100,
+        minHeight: 720,
         show: false,
         backgroundColor: "#050505",
-        title: "Helios SLM Marketplace",
+        title: "Helios — Local Hermes Runtime",
+        titleBarStyle: "hiddenInset",
+        trafficLightPosition: { x: 16, y: 16 },
         webPreferences: {
             preload: path.join(__dirname, "preload.js"),
             contextIsolation: true,
@@ -118,45 +140,45 @@ async function createWindow(): Promise<void> {
         },
     });
     mainWindow.once("ready-to-show", () => mainWindow?.show());
+    mainWindow.webContents.once("did-finish-load", () => {
+        void localRuntime?.snapshot().then((snapshot) => {
+            sendToRenderer(desktopIpc.runtimeSnapshot, snapshot);
+        });
+    });
     mainWindow.on("closed", () => {
         mainWindow = null;
     });
-    await mainWindow.loadURL(MARKETPLACE_ORIGIN);
+    await mainWindow.loadFile(rendererPath);
 }
 
-function registerIpc(): void {
-    ipcMain.handle(desktopIpc.installModel, async (event, slug: unknown) => {
-        assertTrustedIpc(event);
-        if (!modelVault) throw new Error("The secure model vault is unavailable.");
-        return modelVault.installModel(String(slug));
-    });
-    ipcMain.handle(desktopIpc.listInstalledModels, async (event) => {
-        assertTrustedIpc(event);
-        if (!modelVault) throw new Error("The secure model vault is unavailable.");
-        return modelVault.listInstalledModels();
-    });
-}
-
-app.whenReady().then(async () => {
+if (ownsSingleInstanceLock) void app.whenReady().then(async () => {
     try {
         Menu.setApplicationMenu(null);
         configureSession();
-        modelVault = new ModelVault({
-            userDataPath: app.getPath("userData"),
-            marketplaceOrigin: MARKETPLACE_ORIGIN,
-            session: session.defaultSession,
-            onStatus: sendStatus,
+        localRuntime = new LocalHeliosRuntime({
+            appDataPath: app.getPath("userData"),
+            onModelStatus: (status: DesktopModelStatus) => sendToRenderer(desktopIpc.modelStatus, status),
+            onSnapshot: (snapshot: RuntimeSnapshot) => sendToRenderer(desktopIpc.runtimeSnapshot, snapshot),
+            onHermesEvent: (event: HermesStreamEvent) => sendToRenderer(desktopIpc.hermesEvent, event),
+            onLog: (event: RuntimeLogEvent) => sendToRenderer(desktopIpc.runtimeLog, event),
         });
-        await modelVault.initialize();
         registerIpc();
+        await localRuntime.initialize();
         await createWindow();
     } catch (error) {
         dialog.showErrorBox(
-            "Helios secure startup failed",
-            error instanceof Error ? error.message : "The desktop security boundary could not be initialized.",
+            "Helios local startup failed",
+            error instanceof Error ? error.message : "The desktop runtime could not be initialized.",
         );
         app.quit();
     }
+});
+
+app.on("second-instance", () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
 });
 
 app.on("web-contents-created", (_event, contents) => hardenWebContents(contents));
@@ -165,4 +187,12 @@ app.on("window-all-closed", () => {
 });
 app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) void createWindow();
+});
+app.on("before-quit", (event) => {
+    if (quitAfterShutdown || !localRuntime) return;
+    event.preventDefault();
+    void localRuntime.shutdown().finally(() => {
+        quitAfterShutdown = true;
+        app.quit();
+    });
 });
