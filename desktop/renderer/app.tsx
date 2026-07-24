@@ -1,6 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type JSX } from "react";
+import {
+    useCallback,
+    useEffect,
+    useMemo,
+    useRef,
+    useState,
+    type FormEvent,
+    type JSX,
+} from "react";
 import { createRoot } from "react-dom/client";
 import type {
+    AgentAccessMode,
+    AgentApprovalDecision,
+    AgentApprovalRequest,
+    AgentExecutionGraph,
+    AgentTask,
+    AgentToolTrace,
     DesktopBridge,
     DesktopModel,
     HermesMessage,
@@ -11,6 +25,8 @@ import type {
     RuntimeService,
     RuntimeSnapshot,
 } from "../contracts";
+import { PipelineCanvas } from "./pipeline-canvas";
+import { ToolTimeline } from "./tool-timeline";
 
 declare global {
     interface Window {
@@ -22,24 +38,39 @@ type View = "hermes" | "models" | "services" | "activity";
 
 type ConversationMessage = {
     id: string;
+    requestId: string;
     role: "user" | "assistant";
     content: string;
     status?: string;
     usage?: HermesUsage;
 };
 
+type GraphsByRequest = Record<string, AgentExecutionGraph>;
+type TracesByRequest = Record<string, AgentToolTrace[]>;
+type ApprovalsByRequest = Record<string, AgentApprovalRequest[]>;
+
 const modeLabels: Array<{ id: HermesMode; label: string; description: string }> = [
     { id: "maintain", label: "Maintain", description: "Triage and repository maintenance" },
-    { id: "build", label: "Build", description: "Requirements through implementation" },
+    { id: "build", label: "Build", description: "Plan and execute implementation work" },
     { id: "security_audit", label: "Audit", description: "Defensive repository review" },
     { id: "chat", label: "Chat", description: "Direct local model conversation" },
+];
+
+const accessModeLabels: Array<{
+    id: AgentAccessMode;
+    label: string;
+    description: string;
+}> = [
+    { id: "ask", label: "Ask", description: "Request approval before mutations or commands" },
+    { id: "project", label: "Project", description: "Work inside the selected project boundary" },
+    { id: "full", label: "Full access", description: "Allow broad local tools for this project" },
 ];
 
 const initialLogs: RuntimeLogEvent[] = [{
     timestamp: new Date().toISOString(),
     source: "desktop",
     level: "info",
-    message: "Local renderer initialized. Network access is disabled in this process.",
+    message: "Local renderer initialized. Renderer network access is blocked.",
 }];
 
 function formatBytes(bytes: number): string {
@@ -69,6 +100,12 @@ function statusTone(state: DesktopModel["state"] | RuntimeService["state"]): str
     return "is-idle";
 }
 
+function projectName(projectPath: string | undefined): string {
+    if (!projectPath) return "Choose project";
+    const segments = projectPath.split(/[\\/]/).filter(Boolean);
+    return segments.at(-1) ?? projectPath;
+}
+
 function BrandMark(): JSX.Element {
     return (
         <span className="brand-mark" aria-hidden="true">
@@ -84,9 +121,9 @@ function StatusDot({ tone }: { tone: string }): JSX.Element {
 function RuntimeBadge({ snapshot }: { snapshot: RuntimeSnapshot | null }): JSX.Element {
     const modelReady = Boolean(snapshot?.activeModelId);
     return (
-        <div className="runtime-badge">
+        <div className="runtime-badge" aria-label={modelReady ? "Local inference ready" : "Local runtime idle"}>
             <StatusDot tone={modelReady ? "is-ready" : "is-idle"} />
-            <span>{modelReady ? "INFERENCE READY" : "LOCAL RUNTIME"}</span>
+            <span>{modelReady ? "INFERENCE READY" : "RUNTIME IDLE"}</span>
             <span className="runtime-divider">/</span>
             <strong>ON DEVICE</strong>
         </div>
@@ -99,14 +136,107 @@ function App(): JSX.Element {
     const [snapshot, setSnapshot] = useState<RuntimeSnapshot | null>(null);
     const [logs, setLogs] = useState<RuntimeLogEvent[]>(initialLogs);
     const [messages, setMessages] = useState<ConversationMessage[]>([]);
+    const [graphsByRequest, setGraphsByRequest] = useState<GraphsByRequest>({});
+    const [tracesByRequest, setTracesByRequest] = useState<TracesByRequest>({});
+    const [approvalsByRequest, setApprovalsByRequest] = useState<ApprovalsByRequest>({});
+    const [focusedRunId, setFocusedRunId] = useState<string | null>(null);
+    const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
     const [mode, setMode] = useState<HermesMode>("build");
-    const [selectedModelId, setSelectedModelId] = useState("hermes-coder-7b");
+    const [selectedModelId, setSelectedModelId] = useState("auto");
     const [prompt, setPrompt] = useState("");
     const [requestId, setRequestId] = useState<string | null>(null);
     const [operationError, setOperationError] = useState<string | null>(null);
-    const activeModelIdRef = useRef<string | null>(null);
+    const lastSequenceByRequest = useRef<Record<string, number>>({});
+    const projectPathRef = useRef<string | null>(null);
+
+    const clearTaskState = useCallback((): void => {
+        setMessages([]);
+        setGraphsByRequest({});
+        setTracesByRequest({});
+        setApprovalsByRequest({});
+        setPrompt("");
+        setFocusedRunId(null);
+        setSelectedTaskId(null);
+        setSelectedModelId("auto");
+        lastSequenceByRequest.current = {};
+    }, []);
+
+    const acceptSnapshot = useCallback((value: RuntimeSnapshot): void => {
+        const previousProjectPath = projectPathRef.current;
+        projectPathRef.current = value.projectPath;
+        if (previousProjectPath !== null && previousProjectPath !== value.projectPath) {
+            clearTaskState();
+        }
+        setSnapshot(value);
+    }, [clearTaskState]);
 
     const handleHermesEvent = useCallback((event: HermesStreamEvent): void => {
+        if (
+            event.sequence !== undefined
+            && event.sequence <= (lastSequenceByRequest.current[event.requestId] ?? -1)
+        ) {
+            return;
+        }
+        if (event.sequence !== undefined) {
+            lastSequenceByRequest.current[event.requestId] = event.sequence;
+        }
+        setFocusedRunId(event.requestId);
+
+        if (event.type === "graph") {
+            setGraphsByRequest((current) => ({ ...current, [event.requestId]: event.graph }));
+            const runningTask = event.graph.tasks.find((task) => (
+                ["loading_model", "running", "verifying"].includes(task.status)
+            ));
+            setMessages((current) => current.map((message) => (
+                message.id === event.requestId
+                    ? {
+                        ...message,
+                        status: event.graph.status === "awaiting_approval"
+                            ? "Waiting for permission"
+                            : runningTask
+                                ? `${runningTask.title} · ${runningTask.status.replaceAll("_", " ")}`
+                                : event.graph.status === "completed"
+                                    ? "Finalizing verified result"
+                                    : event.graph.status.replaceAll("_", " "),
+                    }
+                    : message
+            )));
+            setSelectedTaskId((current) => (
+                current && event.graph.tasks.some((task) => task.id === current)
+                    ? current
+                    : event.graph.tasks.find((task) => task.status === "running")?.id
+                        ?? event.graph.tasks[0]?.id
+                        ?? null
+            ));
+            return;
+        }
+        if (event.type === "tool") {
+            setTracesByRequest((current) => {
+                const existing = current[event.requestId] ?? [];
+                const traceIndex = existing.findIndex((trace) => trace.id === event.trace.id);
+                const next = [...existing];
+                if (traceIndex === -1) next.push(event.trace);
+                else next[traceIndex] = event.trace;
+                return { ...current, [event.requestId]: next };
+            });
+            return;
+        }
+        if (event.type === "approval") {
+            setApprovalsByRequest((current) => {
+                const existing = current[event.requestId] ?? [];
+                const next = [
+                    ...existing.filter((approval) => approval.id !== event.approval.id),
+                    event.approval,
+                ];
+                return { ...current, [event.requestId]: next };
+            });
+            setMessages((current) => current.map((message) => (
+                message.id === event.requestId
+                    ? { ...message, status: `Approval required for ${event.approval.toolName.replaceAll("_", " ")}` }
+                    : message
+            )));
+            return;
+        }
         if (event.type === "status") {
             setMessages((current) => current.map((message) => (
                 message.id === event.requestId ? { ...message, status: event.message } : message
@@ -116,7 +246,7 @@ function App(): JSX.Element {
         if (event.type === "token") {
             setMessages((current) => current.map((message) => (
                 message.id === event.requestId
-                    ? { ...message, content: message.content + event.token, status: "Streaming locally" }
+                    ? { ...message, content: message.content + event.token, status: "Responding locally" }
                     : message
             )));
             return;
@@ -127,31 +257,25 @@ function App(): JSX.Element {
                     ? { ...message, content: event.message, status: undefined, usage: event.usage }
                     : message
             )));
-            setRequestId(null);
+            setApprovalsByRequest((current) => ({ ...current, [event.requestId]: [] }));
+            setRequestId((current) => current === event.requestId ? null : current);
             return;
         }
-        setMessages((current) => current.map((message) => (
-            message.id === event.requestId
-                ? { ...message, content: event.message, status: undefined }
-                : message
-        )));
-        setRequestId(null);
+        if (event.type === "error") {
+            setMessages((current) => current.map((message) => (
+                message.id === event.requestId
+                    ? { ...message, content: event.message, status: undefined }
+                    : message
+            )));
+            setApprovalsByRequest((current) => ({ ...current, [event.requestId]: [] }));
+            setRequestId((current) => current === event.requestId ? null : current);
+        }
     }, []);
 
     useEffect(() => {
         if (!bridge) return;
         const cleanups = [
-            bridge.onRuntimeSnapshot((value) => {
-                if (
-                    activeModelIdRef.current
-                    && value.activeModelId
-                    && activeModelIdRef.current !== value.activeModelId
-                ) {
-                    setMessages([]);
-                }
-                activeModelIdRef.current = value.activeModelId;
-                setSnapshot(value);
-            }),
+            bridge.onRuntimeSnapshot(acceptSnapshot),
             bridge.onModelStatus((status) => {
                 setLogs((current) => [...current.slice(-299), {
                     timestamp: new Date().toISOString(),
@@ -161,42 +285,50 @@ function App(): JSX.Element {
                 }]);
             }),
             bridge.onRuntimeLog((event) => setLogs((current) => [...current.slice(-299), event])),
-            bridge.onHermesEvent((event) => handleHermesEvent(event)),
+            bridge.onHermesEvent(handleHermesEvent),
         ];
         void bridge.getRuntimeSnapshot()
-            .then(setSnapshot)
+            .then(acceptSnapshot)
             .catch((error: unknown) => setOperationError(error instanceof Error ? error.message : String(error)));
         return () => cleanups.forEach((cleanup) => cleanup());
-    }, [bridge, handleHermesEvent]);
+    }, [acceptSnapshot, bridge, handleHermesEvent]);
 
-    useEffect(() => {
-        document.getElementById("message-end")?.scrollIntoView({ behavior: "smooth", block: "end" });
-    }, [messages]);
-
-    const requestedModel = snapshot?.models.find((model) => model.id === selectedModelId) ?? null;
-    const requestedModelIsUsable = requestedModel
-        && requestedModel.role !== "embedding"
-        && ["installed", "loading", "running"].includes(requestedModel.state);
-    const usableChatModels = snapshot?.models
-        .filter((model) => (
-            model.role !== "embedding"
-            && ["installed", "loading", "running"].includes(model.state)
-        ))
-        .sort((left, right) => (
-            Number(right.active) - Number(left.active)
-            || ["coder", "planner", "fast"].indexOf(left.role) - ["coder", "planner", "fast"].indexOf(right.role)
-        )) ?? [];
-    const selectedModel = requestedModelIsUsable ? requestedModel : usableChatModels[0] ?? null;
-    const effectiveSelectedModelId = selectedModel?.id ?? selectedModelId;
+    const usableChatModels = useMemo(() => (
+        snapshot?.models
+            .filter((model) => (
+                model.role !== "embedding"
+                && ["installed", "loading", "running"].includes(model.state)
+            ))
+            .sort((left, right) => (
+                Number(right.active) - Number(left.active)
+                || ["planner", "coder", "fast"].indexOf(left.role)
+                - ["planner", "coder", "fast"].indexOf(right.role)
+            )) ?? []
+    ), [snapshot]);
+    const autoModel = usableChatModels.find((model) => model.role === "planner") ?? null;
+    const selectedModel = selectedModelId === "auto" || mode !== "chat"
+        ? autoModel
+        : usableChatModels.find((model) => model.id === selectedModelId) ?? null;
     const installedChatModels = useMemo(
         () => snapshot?.models.filter((model) => model.role !== "embedding" && model.state !== "missing") ?? [],
         [snapshot],
     );
+    const activeGraph = focusedRunId ? graphsByRequest[focusedRunId] ?? null : null;
+    const selectedTask = activeGraph?.tasks.find((task) => task.id === selectedTaskId) ?? null;
 
     async function runOperation(operation: () => Promise<RuntimeSnapshot>): Promise<void> {
         setOperationError(null);
         try {
-            setSnapshot(await operation());
+            acceptSnapshot(await operation());
+        } catch (error) {
+            setOperationError(error instanceof Error ? error.message : String(error));
+        }
+    }
+
+    async function runVoidOperation(operation: () => Promise<void>): Promise<void> {
+        setOperationError(null);
+        try {
+            await operation();
         } catch (error) {
             setOperationError(error instanceof Error ? error.message : String(error));
         }
@@ -205,8 +337,12 @@ function App(): JSX.Element {
     async function sendPrompt(event: FormEvent): Promise<void> {
         event.preventDefault();
         if (!bridge || requestId || !prompt.trim()) return;
-        if (!selectedModel || selectedModel.state === "missing" || selectedModel.role === "embedding") {
-            setOperationError("Download and select a chat model before asking Hermes.");
+        if (!selectedModel) {
+            setOperationError(
+                selectedModelId === "auto"
+                    ? "Auto requires the installed Hermes Triage planner model."
+                    : "The selected Direct Chat model is not installed.",
+            );
             setView("models");
             return;
         }
@@ -218,17 +354,21 @@ function App(): JSX.Element {
             .map((message) => ({ role: message.role, content: message.content }));
         setMessages((current) => [
             ...current,
-            { id: `${id}_user`, role: "user", content: cleanPrompt },
-            { id, role: "assistant", content: "", status: "Starting local inference" },
+            { id: `${id}_user`, requestId: id, role: "user", content: cleanPrompt },
+            { id, requestId: id, role: "assistant", content: "", status: "Creating an execution plan" },
         ]);
         setPrompt("");
         setRequestId(id);
+        setFocusedRunId(id);
+        setSelectedTaskId(null);
         setOperationError(null);
+        const requestedModelId = selectedModelId === "auto" ? "auto" : selectedModel.id;
         try {
             await bridge.runHermes({
                 requestId: id,
-                modelId: selectedModel.id,
+                modelId: requestedModelId,
                 mode,
+                accessMode: snapshot?.accessMode ?? "project",
                 prompt: cleanPrompt,
                 history,
             });
@@ -236,7 +376,7 @@ function App(): JSX.Element {
             handleHermesEvent({
                 requestId: id,
                 type: "error",
-                modelId: selectedModel.id,
+                modelId: requestedModelId,
                 message: error instanceof Error ? error.message : String(error),
             });
         }
@@ -244,7 +384,34 @@ function App(): JSX.Element {
 
     async function cancelInference(): Promise<void> {
         if (!bridge || !requestId) return;
-        await bridge.cancelHermes(requestId);
+        await runVoidOperation(() => bridge.cancelHermes(requestId));
+    }
+
+    async function resolveApproval(
+        approval: AgentApprovalRequest,
+        decision: AgentApprovalDecision,
+    ): Promise<void> {
+        if (!bridge) return;
+        try {
+            await bridge.resolveApproval(approval.id, decision);
+            setApprovalsByRequest((current) => ({
+                ...current,
+                [approval.requestId]: (current[approval.requestId] ?? [])
+                    .filter((candidate) => candidate.id !== approval.id),
+            }));
+            setMessages((current) => current.map((message) => (
+                message.id === approval.requestId
+                    ? {
+                        ...message,
+                        status: decision === "deny"
+                            ? "Permission denied · stopping task"
+                            : "Permission granted · resuming pipeline",
+                    }
+                    : message
+            )));
+        } catch (error) {
+            setOperationError(error instanceof Error ? error.message : String(error));
+        }
     }
 
     if (!bridge) {
@@ -264,34 +431,77 @@ function App(): JSX.Element {
                     <BrandMark />
                     <span>HELIOS</span>
                     <span className="brand-slash">/</span>
-                    <span className="brand-product">HERMES LOCAL</span>
+                    <span className="brand-product">HERMES</span>
+                </div>
+                <div className="project-controls">
+                    <button
+                        className="project-selector"
+                        disabled={Boolean(requestId)}
+                        onClick={() => runOperation(() => bridge.chooseProjectFolder())}
+                        title={snapshot?.projectPath}
+                        type="button"
+                    >
+                        <span>PROJECT</span>
+                        <strong>{projectName(snapshot?.projectPath)}</strong>
+                    </button>
+                    <label className="access-selector">
+                        <span>ACCESS</span>
+                        <select
+                            aria-label="Agent access policy"
+                            disabled={Boolean(requestId)}
+                            onChange={(event) => runOperation(() => (
+                                bridge.setAccessMode(event.target.value as AgentAccessMode)
+                            ))}
+                            title={accessModeLabels.find((item) => item.id === snapshot?.accessMode)?.description}
+                            value={snapshot?.accessMode ?? "project"}
+                        >
+                            {accessModeLabels.map((item) => (
+                                <option key={item.id} value={item.id}>{item.label}</option>
+                            ))}
+                        </select>
+                    </label>
                 </div>
                 <RuntimeBadge snapshot={snapshot} />
             </header>
 
             <aside className="sidebar">
-                <nav aria-label="Primary navigation">
-                    {([
-                        ["hermes", "01", "Hermes"],
-                        ["models", "02", "Models"],
-                        ["services", "03", "Services"],
-                        ["activity", "04", "Activity"],
-                    ] as Array<[View, string, string]>).map(([id, number, label]) => (
-                        <button
-                            className={view === id ? "nav-item is-active" : "nav-item"}
-                            key={id}
-                            onClick={() => setView(id)}
-                            type="button"
-                        >
-                            <span>{number}</span>
-                            {label}
-                        </button>
-                    ))}
-                </nav>
+                <div>
+                    <button
+                        className="new-task-button"
+                        disabled={Boolean(requestId)}
+                        onClick={() => {
+                            setView("hermes");
+                            clearTaskState();
+                        }}
+                        type="button"
+                    >
+                        <span aria-hidden="true">＋</span>
+                        New task
+                    </button>
+                    <nav aria-label="Primary navigation">
+                        {([
+                            ["hermes", "01", "Agent"],
+                            ["models", "02", "Models"],
+                            ["services", "03", "Runtime"],
+                            ["activity", "04", "Activity"],
+                        ] as Array<[View, string, string]>).map(([id, number, label]) => (
+                            <button
+                                aria-pressed={view === id}
+                                className={view === id ? "nav-item is-active" : "nav-item"}
+                                key={id}
+                                onClick={() => setView(id)}
+                                type="button"
+                            >
+                                <span>{number}</span>
+                                {label}
+                            </button>
+                        ))}
+                    </nav>
+                </div>
                 <div className="sidebar-foot">
-                    <span>EXECUTION</span>
-                    <strong>LOCAL ONLY</strong>
-                    <small>Renderer network: blocked</small>
+                    <span>MODEL EXECUTION</span>
+                    <strong>ON DEVICE</strong>
+                    <small>Renderer network blocked</small>
                 </div>
             </aside>
 
@@ -304,29 +514,41 @@ function App(): JSX.Element {
                 )}
                 {view === "hermes" && (
                     <HermesView
+                        activeGraph={activeGraph}
+                        activeRunId={focusedRunId}
+                        approvalsByRequest={approvalsByRequest}
                         cancelInference={cancelInference}
                         installedModels={installedChatModels}
                         messages={messages}
                         mode={mode}
-                        openWorkspace={() => bridge.openWorkspaceFolder()}
+                        openWorkspace={() => runVoidOperation(() => bridge.openWorkspaceFolder())}
                         prompt={prompt}
                         requestId={requestId}
+                        resolveApproval={resolveApproval}
                         selectedModel={selectedModel}
-                        selectedModelId={effectiveSelectedModelId}
+                        selectedModelId={selectedModelId}
+                        selectedTask={selectedTask}
+                        selectedTaskId={selectedTaskId}
                         sendPrompt={sendPrompt}
-                        setMode={setMode}
+                        setMode={(nextMode) => {
+                            setMode(nextMode);
+                            if (nextMode !== "chat") setSelectedModelId("auto");
+                        }}
                         setPrompt={setPrompt}
                         setSelectedModelId={setSelectedModelId}
+                        setSelectedTaskId={setSelectedTaskId}
                         snapshot={snapshot}
                         startRuntime={() => runOperation(() => bridge.startAllServices())}
+                        tracesByRequest={tracesByRequest}
                     />
                 )}
                 {view === "models" && (
                     <ModelsView
-                        snapshot={snapshot}
                         downloadModel={(modelId) => runOperation(() => bridge.downloadModel(modelId))}
                         importOllamaModel={(modelId) => runOperation(() => bridge.importOllamaModel(modelId))}
-                        openFolder={() => bridge.openModelsFolder()}
+                        openFolder={() => runVoidOperation(() => bridge.openModelsFolder())}
+                        runActive={Boolean(requestId)}
+                        snapshot={snapshot}
                         startModel={(modelId) => runOperation(() => bridge.startModel(modelId))}
                         startRuntime={() => runOperation(() => bridge.startAllServices())}
                     />
@@ -339,6 +561,9 @@ function App(): JSX.Element {
 }
 
 type HermesViewProps = {
+    activeGraph: AgentExecutionGraph | null;
+    activeRunId: string | null;
+    approvalsByRequest: ApprovalsByRequest;
     cancelInference: () => Promise<void>;
     installedModels: DesktopModel[];
     messages: ConversationMessage[];
@@ -346,30 +571,52 @@ type HermesViewProps = {
     openWorkspace: () => Promise<void>;
     prompt: string;
     requestId: string | null;
+    resolveApproval: (
+        approval: AgentApprovalRequest,
+        decision: AgentApprovalDecision,
+    ) => Promise<void>;
     selectedModel: DesktopModel | null;
     selectedModelId: string;
+    selectedTask: AgentTask | null;
+    selectedTaskId: string | null;
     sendPrompt: (event: FormEvent) => Promise<void>;
     setMode: (mode: HermesMode) => void;
     setPrompt: (prompt: string) => void;
     setSelectedModelId: (modelId: string) => void;
+    setSelectedTaskId: (taskId: string | null) => void;
     snapshot: RuntimeSnapshot | null;
     startRuntime: () => Promise<void>;
+    tracesByRequest: TracesByRequest;
 };
 
 function HermesView(props: HermesViewProps): JSX.Element {
+    const messageListRef = useRef<HTMLDivElement>(null);
+    const shouldFollowRef = useRef(true);
     const activeModel = props.snapshot?.models.find((model) => model.active);
+    const liveStatus = props.requestId
+        ? props.messages.find((message) => message.id === props.requestId)?.status ?? "Agent running"
+        : "Agent idle";
+
+    useEffect(() => {
+        if (!shouldFollowRef.current) return;
+        const list = messageListRef.current;
+        if (list) list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
+    }, [props.messages, props.tracesByRequest, props.approvalsByRequest]);
+
     return (
         <section className="hermes-layout view-enter">
             <div className="conversation">
-                <div className="section-heading conversation-heading">
+                <header className="agent-header">
                     <div>
-                        <p>LOCAL AGENCY / PRIVATE INFERENCE</p>
-                        <h1>Hermes</h1>
+                        <p>LOCAL AGENT</p>
+                        <h1>{props.requestId ? "Working on task" : "New task"}</h1>
                     </div>
-                    <div className="mode-switcher" aria-label="Hermes mode">
+                    <div className="mode-switcher" aria-label="Hermes mode" role="group">
                         {modeLabels.map((item) => (
                             <button
+                                aria-pressed={props.mode === item.id}
                                 className={props.mode === item.id ? "is-active" : ""}
+                                disabled={Boolean(props.requestId)}
                                 key={item.id}
                                 onClick={() => props.setMode(item.id)}
                                 title={item.description}
@@ -379,17 +626,31 @@ function HermesView(props: HermesViewProps): JSX.Element {
                             </button>
                         ))}
                     </div>
-                </div>
+                </header>
 
-                <div className="message-list" aria-live="polite">
+                <div
+                    className="message-list"
+                    onScroll={(event) => {
+                        const element = event.currentTarget;
+                        shouldFollowRef.current = (
+                            element.scrollHeight - element.scrollTop - element.clientHeight < 96
+                        );
+                    }}
+                    ref={messageListRef}
+                >
+                    <p className="sr-only" aria-live="polite">{liveStatus}</p>
                     {props.messages.length === 0 && (
                         <div className="empty-conversation">
-                            <span className="empty-index">H/01</span>
-                            <h2>Your local software agency.</h2>
+                            <span className="empty-index">HERMES / AUTO</span>
+                            <h2>What should Hermes do?</h2>
                             <p>
-                                Choose an installed model and ask Hermes to maintain, build, audit,
-                                or reason. Prompts and responses stay inside this Electron process.
+                                Hermes plans the work, validates a dependency graph, assigns each step
+                                to a capable local SLM, executes tools, and verifies the result.
                             </p>
+                            <div className="empty-context">
+                                <span>PROJECT</span>
+                                <code>{props.snapshot?.projectPath ?? "Choose a project from the top bar"}</code>
+                            </div>
                             {!activeModel && props.installedModels.length > 0 && (
                                 <button className="text-action" onClick={props.startRuntime} type="button">
                                     START LOCAL RUNTIME →
@@ -397,28 +658,52 @@ function HermesView(props: HermesViewProps): JSX.Element {
                             )}
                         </div>
                     )}
-                    {props.messages.map((message) => (
-                        <article className={`message message-${message.role}`} key={message.id}>
-                            <div className="message-meta">
-                                <span>{message.role === "user" ? "YOU" : "HERMES"}</span>
-                                {message.status && <small>{message.status}</small>}
-                            </div>
-                            <div className={message.status ? "message-content is-streaming" : "message-content"}>
-                                {message.content || " "}
-                            </div>
-                            {message.usage && (
-                                <div className="message-usage">
-                                    {message.usage.totalTokens} TOKENS · {(message.usage.elapsedMs / 1000).toFixed(1)} S · $0.000 LOCAL
-                                </div>
-                            )}
-                        </article>
-                    ))}
-                    <div id="message-end" />
+                    <div className="thread">
+                        {props.messages.map((message) => {
+                            const traces = props.tracesByRequest[message.requestId] ?? [];
+                            const approvals = props.approvalsByRequest[message.requestId] ?? [];
+                            return (
+                                <article className={`message message-${message.role}`} key={message.id}>
+                                    <div className="message-meta">
+                                        <span>{message.role === "user" ? "YOU" : "HERMES"}</span>
+                                        {message.status && <small>{message.status}</small>}
+                                    </div>
+                                    <div className="message-body">
+                                        {message.role === "assistant" && (traces.length > 0 || approvals.length > 0) && (
+                                            <ToolTimeline
+                                                onApprove={(approval, decision) => (
+                                                    props.resolveApproval(approval, decision)
+                                                )}
+                                                onDeny={(approval) => props.resolveApproval(approval, "deny")}
+                                                pendingApprovals={approvals}
+                                                traces={traces}
+                                            />
+                                        )}
+                                        {(message.content || message.role === "assistant") && (
+                                            <div
+                                                className={message.status
+                                                    ? "message-content is-streaming"
+                                                    : "message-content"}
+                                            >
+                                                {message.content || " "}
+                                            </div>
+                                        )}
+                                        {message.usage && (
+                                            <div className="message-usage">
+                                                {message.usage.totalTokens} TOKENS ·{" "}
+                                                {(message.usage.elapsedMs / 1000).toFixed(1)} S · $0.000 LOCAL
+                                            </div>
+                                        )}
+                                    </div>
+                                </article>
+                            );
+                        })}
+                    </div>
                 </div>
 
                 <form className="composer" onSubmit={props.sendPrompt}>
                     <textarea
-                        aria-label="Message Hermes"
+                        aria-label="Give Hermes a task"
                         disabled={Boolean(props.requestId)}
                         onChange={(event) => props.setPrompt(event.target.value)}
                         onKeyDown={(event) => {
@@ -427,26 +712,40 @@ function HermesView(props: HermesViewProps): JSX.Element {
                                 event.currentTarget.form?.requestSubmit();
                             }
                         }}
-                        placeholder="Give Hermes a repository task…"
+                        placeholder="Ask Hermes to inspect, build, test, or change this project…"
                         rows={3}
                         value={props.prompt}
                     />
                     <div className="composer-toolbar">
                         <div className="model-select-wrap">
-                            <span>MODEL</span>
+                            <span>AGENT</span>
                             <select
-                                aria-label="Local model"
+                                aria-label="Agent model routing"
+                                disabled={Boolean(props.requestId)}
                                 onChange={(event) => props.setSelectedModelId(event.target.value)}
                                 value={props.selectedModelId}
                             >
-                                {(props.snapshot?.models ?? [])
-                                    .filter((model) => model.role !== "embedding")
-                                    .map((model) => (
-                                        <option disabled={model.state === "missing"} key={model.id} value={model.id}>
-                                            {model.name}{model.state === "missing" ? " — download required" : ""}
-                                        </option>
-                                    ))}
+                                <option value="auto">Auto · Hermes orchestrator</option>
+                                {props.mode === "chat" && (
+                                    (props.snapshot?.models ?? [])
+                                        .filter((model) => model.role !== "embedding")
+                                        .map((model) => (
+                                            <option disabled={model.state === "missing"} key={model.id} value={model.id}>
+                                                Direct Chat · {model.name}
+                                                {model.state === "missing" ? " — download required" : ""}
+                                            </option>
+                                        ))
+                                )}
                             </select>
+                        </div>
+                        <div className="composer-context">
+                            <span>{props.snapshot?.accessMode?.toUpperCase() ?? "PROJECT"} ACCESS</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                                {props.selectedModelId === "auto"
+                                    ? "PLANNER + SPECIALIST ROUTING"
+                                    : `DIRECT CHAT · ${props.selectedModel?.name ?? "NO MODEL"}`}
+                            </span>
                         </div>
                         {props.requestId ? (
                             <button className="primary-action stop-action" onClick={props.cancelInference} type="button">
@@ -455,62 +754,98 @@ function HermesView(props: HermesViewProps): JSX.Element {
                         ) : (
                             <button
                                 className="primary-action"
-                                disabled={!props.prompt.trim() || props.selectedModel?.state === "missing"}
+                                disabled={!props.prompt.trim() || !props.selectedModel}
                                 type="submit"
                             >
-                                RUN LOCALLY
+                                RUN TASK
                             </button>
                         )}
                     </div>
                 </form>
             </div>
 
-            <aside className="runtime-inspector">
-                <p className="inspector-label">ACTIVE RUNTIME</p>
-                <div className="active-model">
-                    <span>{activeModel ? "RUNNING" : "STANDBY"}</span>
-                    <strong>{activeModel?.name ?? "No model loaded"}</strong>
-                    <small>{activeModel?.family ?? "Start the runtime from Models"}</small>
+            <aside className="execution-inspector" aria-label="Execution inspector">
+                <PipelineCanvas
+                    graph={props.activeGraph}
+                    onSelectTask={props.setSelectedTaskId}
+                    selectedTaskId={props.selectedTaskId}
+                />
+                <TaskDetails task={props.selectedTask} />
+                <div className="inspector-runtime">
+                    <div className="inspector-runtime-heading">
+                        <span>LOCAL SERVICES</span>
+                        <small>{props.activeRunId ? "RUN SELECTED" : "IDLE"}</small>
+                    </div>
+                    <div className="inspector-services">
+                        {(props.snapshot?.services ?? []).map((service) => (
+                            <div key={service.id}>
+                                <StatusDot tone={statusTone(service.state)} />
+                                <span>{service.name}</span>
+                                <small>{stateLabel(service.state)}</small>
+                            </div>
+                        ))}
+                    </div>
+                    <button className="text-action workspace-action" onClick={props.openWorkspace} type="button">
+                        OPEN PROJECT →
+                    </button>
                 </div>
-                <div className="runtime-meter" aria-hidden="true">
-                    <i />
-                    <i />
-                    <i />
-                    <i />
-                    <i />
-                    <i />
-                </div>
-                <dl className="runtime-facts">
-                    <div>
-                        <dt>Execution</dt>
-                        <dd>ON DEVICE</dd>
-                    </div>
-                    <div>
-                        <dt>Renderer network</dt>
-                        <dd>BLOCKED</dd>
-                    </div>
-                    <div>
-                        <dt>Model endpoint</dt>
-                        <dd>LOOPBACK + TOKEN</dd>
-                    </div>
-                    <div>
-                        <dt>Cloud cost</dt>
-                        <dd>$0.000</dd>
-                    </div>
-                </dl>
-                <div className="inspector-services">
-                    {(props.snapshot?.services ?? []).slice(0, 4).map((service) => (
-                        <div key={service.id}>
-                            <StatusDot tone={statusTone(service.state)} />
-                            <span>{service.name}</span>
-                            <small>{stateLabel(service.state)}</small>
-                        </div>
-                    ))}
-                </div>
-                <button className="text-action workspace-action" onClick={props.openWorkspace} type="button">
-                    OPEN LOCAL WORKSPACE →
-                </button>
             </aside>
+        </section>
+    );
+}
+
+function TaskDetails({ task }: { task: AgentTask | null }): JSX.Element {
+    if (!task) {
+        return (
+            <section className="task-details task-details-empty">
+                <p>SELECTED STEP</p>
+                <span>Select a pipeline node to inspect its assignment and evidence.</span>
+            </section>
+        );
+    }
+    return (
+        <section className="task-details" aria-labelledby="selected-task-heading">
+            <p>SELECTED STEP · {task.status.replaceAll("_", " ").toUpperCase()}</p>
+            <h3 id="selected-task-heading">{task.title}</h3>
+            <span>{task.purpose}</span>
+            <dl>
+                <div>
+                    <dt>SLM</dt>
+                    <dd>{task.modelName ?? task.modelId ?? "Awaiting assignment"}</dd>
+                </div>
+                <div>
+                    <dt>Role</dt>
+                    <dd>{task.expertRole.replaceAll("_", " ")}</dd>
+                </div>
+                <div>
+                    <dt>Attempt</dt>
+                    <dd>{task.attempt}</dd>
+                </div>
+            </dl>
+            {task.tools.length > 0 && (
+                <div className="task-detail-list">
+                    <strong>TOOLS</strong>
+                    <p>{task.tools.map((tool) => tool.replaceAll("_", " ")).join(" · ")}</p>
+                </div>
+            )}
+            {task.acceptanceCriteria.length > 0 && (
+                <div className="task-detail-list">
+                    <strong>ACCEPTANCE</strong>
+                    <ul>
+                        {task.acceptanceCriteria.map((criterion) => (
+                            <li key={criterion}>{criterion}</li>
+                        ))}
+                    </ul>
+                </div>
+            )}
+            {task.evidence.length > 0 && (
+                <div className="task-detail-list">
+                    <strong>EVIDENCE</strong>
+                    <ul>
+                        {task.evidence.map((evidence) => <li key={evidence}>{evidence}</li>)}
+                    </ul>
+                </div>
+            )}
         </section>
     );
 }
@@ -520,6 +855,7 @@ type ModelsViewProps = {
     downloadModel: (modelId: string) => Promise<void>;
     importOllamaModel: (modelId: string) => Promise<void>;
     openFolder: () => Promise<void>;
+    runActive: boolean;
     startModel: (modelId: string) => Promise<void>;
     startRuntime: () => Promise<void>;
 };
@@ -534,7 +870,14 @@ function ModelsView(props: ModelsViewProps): JSX.Element {
                 </div>
                 <div className="heading-actions">
                     <button onClick={props.openFolder} type="button">OPEN STORAGE</button>
-                    <button className="button-bright" onClick={props.startRuntime} type="button">START ALL</button>
+                    <button
+                        className="button-bright"
+                        disabled={props.runActive}
+                        onClick={props.startRuntime}
+                        type="button"
+                    >
+                        START INSTALLED
+                    </button>
                 </div>
             </div>
             <div className="model-table-head">
@@ -572,15 +915,29 @@ function ModelsView(props: ModelsViewProps): JSX.Element {
                             {(model.state === "missing" || model.state === "error") && (
                                 <>
                                     {model.localImportAvailable && (
-                                        <button onClick={() => props.importOllamaModel(model.id)} type="button">
+                                        <button
+                                            disabled={props.runActive}
+                                            onClick={() => props.importOllamaModel(model.id)}
+                                            type="button"
+                                        >
                                             IMPORT LOCAL
                                         </button>
                                     )}
-                                    <button onClick={() => props.downloadModel(model.id)} type="button">DOWNLOAD</button>
+                                    <button
+                                        disabled={props.runActive}
+                                        onClick={() => props.downloadModel(model.id)}
+                                        type="button"
+                                    >
+                                        DOWNLOAD
+                                    </button>
                                 </>
                             )}
                             {model.state === "installed" && (
-                                <button onClick={() => props.startModel(model.id)} type="button">
+                                <button
+                                    disabled={props.runActive}
+                                    onClick={() => props.startModel(model.id)}
+                                    type="button"
+                                >
                                     {model.role === "embedding" ? "START INDEX" : "LOAD MODEL"}
                                 </button>
                             )}
@@ -606,15 +963,15 @@ function ServicesView({ snapshot }: { snapshot: RuntimeSnapshot | null }): JSX.E
         <section className="services-view view-enter">
             <div className="section-heading">
                 <div>
-                    <p>PROCESS MAP / LOCAL BOUNDARY</p>
-                    <h1>Services</h1>
+                    <p>ACTUAL PROCESSES / LOCAL BOUNDARY</p>
+                    <h1>Runtime</h1>
                 </div>
             </div>
-            <div className="service-diagram">
+            <div className="service-diagram" aria-label="Local runtime request path">
                 <div className="diagram-node diagram-user">YOU</div>
                 <span>IPC</span>
                 <div className="diagram-node">ELECTRON</div>
-                <span>IN PROCESS</span>
+                <span>PLAN + POLICY</span>
                 <div className="diagram-node">HERMES</div>
                 <span>127.0.0.1</span>
                 <div className="diagram-node diagram-model">LLAMA.CPP</div>
@@ -631,16 +988,16 @@ function ServicesView({ snapshot }: { snapshot: RuntimeSnapshot | null }): JSX.E
                             <StatusDot tone={statusTone(service.state)} />
                             {stateLabel(service.state)}
                         </div>
-                        <code>{service.pid ? `PID ${service.pid}` : "IN-PROCESS"}</code>
+                        <code>{service.pid ? `PID ${service.pid}` : "IN PROCESS"}</code>
                     </article>
                 ))}
             </div>
             <div className="local-boundary">
-                <strong>ZERO HOSTED DEPENDENCIES</strong>
+                <strong>LOCAL INFERENCE BOUNDARY</strong>
                 <p>
-                    The renderer cannot make network requests. Model traffic travels from the
-                    Electron main process to a token-protected llama.cpp server bound to loopback.
-                    Runtime records and workspaces are stored in local application data.
+                    The renderer cannot make network requests. Model traffic travels through the
+                    Electron main process to token-protected llama.cpp endpoints bound to loopback.
+                    Agent tools operate under the selected project and access policy shown above.
                 </p>
             </div>
         </section>
@@ -655,7 +1012,7 @@ function ActivityView({ logs, snapshot }: {
         <section className="activity-view view-enter">
             <div className="section-heading">
                 <div>
-                    <p>HONEST TELEMETRY / LOCAL EVENTS</p>
+                    <p>LOCAL EVENT STREAM</p>
                     <h1>Activity</h1>
                 </div>
                 <span className="event-count">{logs.length} EVENTS</span>
@@ -670,8 +1027,8 @@ function ActivityView({ logs, snapshot }: {
                 ))}
             </div>
             <footer className="activity-foot">
-                <span>WORKSPACE</span>
-                <code>{snapshot?.workspacePath ?? "Initializing…"}</code>
+                <span>PROJECT</span>
+                <code>{snapshot?.projectPath ?? "Initializing…"}</code>
             </footer>
         </section>
     );

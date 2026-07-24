@@ -10,9 +10,9 @@ other hosted UI. No `.env` file is required to start the app or run inference.
   permissions, navigation, and new windows disabled.
 - Its Content Security Policy uses `connect-src 'none'`, so prompts, responses, files, and telemetry
   cannot be sent over the network by renderer code.
-- A narrow preload bridge exposes model download/start/stop operations, runtime status, Hermes
-  streaming, cancellation, and the local models folder. It exposes no generic IPC, filesystem, shell,
-  plaintext model stream, or network primitive.
+- A narrow preload bridge exposes model lifecycle operations, runtime status, Hermes events,
+  cancellation, a native project-folder chooser, access-policy selection, and approval decisions. It
+  exposes no generic IPC, filesystem, shell, plaintext model stream, or network primitive.
 - Every IPC handler verifies the exact top-level local renderer and rejects subframes or other
   `webContents`.
 
@@ -25,14 +25,31 @@ stops.
 
 Hermes sends OpenAI-compatible streaming requests from the main process to that loopback endpoint.
 Prompts and responses do not pass through Vercel, Cloudflare, Convex, Ollama, or a browser WebSocket.
-The local run ledger records only execution metadata such as model ID, mode, character counts, token
-usage, duration, and execution location; it does not persist prompt or response text.
+The main process persists owner-only plan, tool-trace, result, and terminal-error records beneath
+Electron application data. These records intentionally include bounded local evidence needed to audit
+an agent run, and never leave the machine through the renderer.
 
-Hermes Coder and Hermes Triage can use a deliberately small local tool surface for creating
-directories and reading, writing, or listing UTF-8 files inside the private Helios workspace. The
-runtime rejects absolute paths, traversal, symbolic-link escapes, oversized arguments/files,
-unsupported tools, shell execution, and destructive filesystem actions. Tool results are fed back to
-the local model so it can report verified actions instead of claiming that unexecuted work succeeded.
+Automatic runs use a validated manager → specialist → critic DAG. Planner JSON is exact-schema
+validated, dependencies must be acyclic, every node has bounded tools/tokens/time, and the independent
+critic must return one exact first-line verdict. A failed deterministic command or mutation remains a
+blocker until that exact action succeeds; model prose cannot override it. Security-audit graphs are
+structurally read-only.
+
+The agent tool surface can list/read/search files, create directories, atomically write or patch text,
+inspect Git state, and run commands inside a project selected through the native directory chooser.
+Absolute paths, traversal, symlink escapes, oversized data, unsupported tools, unsatisfied
+dependencies, and over-budget work are rejected. Commands use a sanitized non-login shell, timeout,
+output cap, cancellation, process-tree termination, and risk classification.
+
+Access policy is explicit:
+
+- **Ask** requests approval for mutations and every command.
+- **Project** permits project-scoped file changes but requests approval for every command.
+- **Full** is session-only, requires a native confirmation, and omits routine project-file
+  approvals. Every shell command still requires exact-action approval.
+
+The project and policy cannot change while a run is active. Prompt text never grants a new filesystem
+root.
 
 ## Model acquisition and storage
 
@@ -65,8 +82,8 @@ The desktop app replaces the hosted demo boundaries with:
 
 - file-backed local run metadata instead of Convex;
 - Electron IPC instead of the browser WebSocket compatibility gateway;
-- in-process Hermes mode and policy selection;
-- bounded local workspace tools with no shell or delete primitive;
+- strict local DAG planning, model routing, evidence, and one bounded critic revision;
+- native project grants and approval-gated local agent tools;
 - a token-protected llama.cpp chat server on loopback;
 - an optional token-protected BGE embedding server on loopback;
 - application-data workspaces and model storage.

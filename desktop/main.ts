@@ -8,9 +8,12 @@ import {
     session,
     shell,
     type IpcMainInvokeEvent,
+    type OpenDialogOptions,
     type WebContents,
 } from "electron";
 import {
+    type AgentAccessMode,
+    type AgentApprovalDecision,
     desktopIpc,
     type DesktopModelStatus,
     type HermesRequest,
@@ -100,6 +103,49 @@ function registerIpc(): void {
         assertTrustedIpc(event);
         requireRuntime().cancelHermes(String(requestId));
     });
+    ipcMain.handle(desktopIpc.chooseProjectFolder, async (event) => {
+        assertTrustedIpc(event);
+        const options: OpenDialogOptions = {
+            title: "Choose a project for Hermes",
+            buttonLabel: "Open project",
+            properties: ["openDirectory"],
+        };
+        const selection = mainWindow
+            ? await dialog.showOpenDialog(mainWindow, options)
+            : await dialog.showOpenDialog(options);
+        if (selection.canceled || !selection.filePaths[0]) return requireRuntime().snapshot();
+        return requireRuntime().setProjectPath(selection.filePaths[0]);
+    });
+    ipcMain.handle(desktopIpc.setAccessMode, async (event, mode: unknown) => {
+        assertTrustedIpc(event);
+        const requestedMode = String(mode) as AgentAccessMode;
+        if (requestedMode === "full") {
+            const confirmation = mainWindow
+                ? await dialog.showMessageBox(mainWindow, {
+                    type: "warning",
+                    buttons: ["Cancel", "Enable for this session"],
+                    defaultId: 0,
+                    cancelId: 0,
+                    title: "Enable Full Access?",
+                    message: "Hermes will be able to change files in the selected project without asking.",
+                    detail: "Every shell command still requires explicit approval. Full Access resets when Helios restarts.",
+                    noLink: true,
+                })
+                : { response: 0 };
+            if (confirmation.response !== 1) return requireRuntime().snapshot();
+        }
+        return requireRuntime().setAccessMode(requestedMode);
+    });
+    ipcMain.handle(
+        desktopIpc.resolveApproval,
+        async (event, approvalId: unknown, decision: unknown) => {
+            assertTrustedIpc(event);
+            requireRuntime().resolveApproval(
+                String(approvalId),
+                String(decision) as AgentApprovalDecision,
+            );
+        },
+    );
     ipcMain.handle(desktopIpc.openModelsFolder, async (event) => {
         assertTrustedIpc(event);
         const error = await shell.openPath(requireRuntime().getModelsPath());

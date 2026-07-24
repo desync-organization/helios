@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type {
+    AgentAccessMode,
+    AgentApprovalDecision,
     DesktopBridge,
     DesktopModelStatus,
     HermesRequest,
@@ -17,6 +19,9 @@ const desktopIpc = {
     stopModel: "helios:model:stop",
     runHermes: "helios:hermes:run",
     cancelHermes: "helios:hermes:cancel",
+    chooseProjectFolder: "helios:project:choose-folder",
+    setAccessMode: "helios:project:set-access-mode",
+    resolveApproval: "helios:agent:resolve-approval",
     openModelsFolder: "helios:models:open-folder",
     openWorkspaceFolder: "helios:workspace:open-folder",
     modelStatus: "helios:event:model-status",
@@ -51,6 +56,15 @@ const bridge: DesktopBridge = Object.freeze({
     ),
     cancelHermes: (requestId: string) => (
         ipcRenderer.invoke(desktopIpc.cancelHermes, String(requestId)) as Promise<void>
+    ),
+    chooseProjectFolder: () => (
+        ipcRenderer.invoke(desktopIpc.chooseProjectFolder) as Promise<RuntimeSnapshot>
+    ),
+    setAccessMode: (mode: AgentAccessMode) => (
+        ipcRenderer.invoke(desktopIpc.setAccessMode, mode) as Promise<RuntimeSnapshot>
+    ),
+    resolveApproval: (approvalId: string, decision: AgentApprovalDecision) => (
+        ipcRenderer.invoke(desktopIpc.resolveApproval, approvalId, decision) as Promise<void>
     ),
     openModelsFolder: () => ipcRenderer.invoke(desktopIpc.openModelsFolder) as Promise<void>,
     openWorkspaceFolder: () => ipcRenderer.invoke(desktopIpc.openWorkspaceFolder) as Promise<void>,

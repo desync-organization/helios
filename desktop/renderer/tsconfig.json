@@ -12,5 +12,5 @@
         "forceConsistentCasingInFileNames": true,
         "types": ["react", "react-dom"]
     },
-    "include": ["./app.tsx", "../contracts.ts"]
+    "include": ["./**/*.tsx", "../contracts.ts"]
 }
