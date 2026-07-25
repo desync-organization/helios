@@ -130,13 +130,7 @@ describe("rigid agent runtime policy", () => {
             "Put a 3D E in this site.",
             true,
             "Implement task must integrate visible work into an existing application file.",
-        )).toEqual([
-            "list_directory",
-            "read_file",
-            "create_directory",
-            "write_file",
-            "apply_patch",
-        ]);
+        )).toEqual(["write_file", "apply_patch"]);
     });
 
     test("does not charge approval waits against the execution deadline", () => {

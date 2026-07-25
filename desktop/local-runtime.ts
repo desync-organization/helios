@@ -510,9 +510,14 @@ export function firstTurnTools(
     task: AgentTask,
     objective: string,
     requireTool: boolean,
-    _evidenceGap: string | null = null,
+    evidenceGap: string | null = null,
 ): AgentToolName[] {
     if (!requireTool) return [...task.tools];
+    if (task.kind === "implement" && evidenceGap) {
+        const recoveryTools: AgentToolName[] = ["write_file", "apply_patch", "run_command"];
+        const grantedRecoveryTools = recoveryTools.filter((name) => task.tools.includes(name));
+        if (grantedRecoveryTools.length > 0) return grantedRecoveryTools;
+    }
     if (
         task.kind === "implement"
         && exactSingleFileConstraint(objective)
