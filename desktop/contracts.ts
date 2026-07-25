@@ -145,6 +145,8 @@ export type AgentToolTrace = {
     runId: string;
     taskId: string;
     name: AgentToolName;
+    modelId: string;
+    modelName: string;
     status: AgentToolStatus;
     summary: string;
     input: string;
@@ -187,7 +189,7 @@ export type RuntimeSnapshot = {
     workspacePath: string;
     projectPath: string;
     accessMode: AgentAccessMode;
-    llamaServerPath: string | null;
+    sglangPythonPath: string | null;
     activeModelId: string | null;
     services: RuntimeService[];
     models: DesktopModel[];
@@ -277,7 +279,7 @@ export type HermesStreamEvent =
 
 export type RuntimeLogEvent = {
     timestamp: string;
-    source: "desktop" | "models" | "llama.cpp" | "hermes" | "security";
+    source: "desktop" | "models" | "sglang" | "hermes" | "security";
     level: "info" | "warning" | "error";
     message: string;
 };

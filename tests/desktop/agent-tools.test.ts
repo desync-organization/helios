@@ -419,19 +419,24 @@ describe("project-scoped agent tools", () => {
         }
     });
 
-    test("classifies every shell command for approval and elevates destructive syntax", () => {
+    test("runs ordinary commands directly and identifies risky or sensitive syntax", () => {
         expect(classifyAgentCommandRisk("bun test")).toEqual({
-            level: "high",
-            requiresApproval: true,
-            reasons: ["runs arbitrary repository code through a local shell"],
+            level: "medium",
+            requiresApproval: false,
+            sensitive: false,
+            reasons: ["runs a bounded command in the selected project"],
         });
         const destructive = classifyAgentCommandRisk("rm -rf build");
         expect(destructive.level).toBe("high");
         expect(destructive.requiresApproval).toBe(true);
+        expect(destructive.sensitive).toBe(true);
         expect(destructive.reasons.join(" ")).toContain("delete");
         expect(classifyAgentCommandRisk("python -c \"print('x')\"").level).toBe("high");
+        expect(classifyAgentCommandRisk("python -c \"print('x')\"").sensitive).toBe(false);
         expect(classifyAgentCommandRisk("cat ../../private.txt").level).toBe("high");
+        expect(classifyAgentCommandRisk("cat ../../private.txt").sensitive).toBe(true);
         expect(classifyAgentCommandRisk("git fetch origin").level).toBe("high");
+        expect(classifyAgentCommandRisk("git fetch origin").sensitive).toBe(false);
         expect(classifyAgentCommandRisk("chmod 777 artifact").level).toBe("high");
         expect(classifyAgentCommandRisk("r\"\"m -rf build").level).toBe("high");
         expect(classifyAgentCommandRisk("c\"\"url https://example.com").level).toBe("high");

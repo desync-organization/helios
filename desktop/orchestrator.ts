@@ -120,7 +120,7 @@ const kindsByExpertRole: Readonly<Record<AgentExpertRole, readonly AgentTaskKind
 
 const modelRolesByExpertRole: Readonly<Record<AgentExpertRole, readonly AgentModelRole[]>> = {
     manager: ["planner"],
-    research: ["fast", "planner"],
+    research: ["planner", "fast"],
     maintainer: ["fast", "planner", "coder"],
     coder: ["coder"],
     test: ["coder"],
@@ -650,9 +650,11 @@ export function stableTopologicalOrder(
 }
 
 function modelRouteRoles(task: Pick<AgentTask, "expertRole" | "modelRole">): readonly AgentModelRole[] {
-    if (task.expertRole === "manager") return ["planner", "coder"];
-    if (task.expertRole === "critic") return ["planner"];
-    if (task.expertRole === "research") return ["planner", "fast"];
+    if (task.expertRole === "manager") return ["coder", "planner"];
+    if (task.expertRole === "critic") return ["coder", "planner"];
+    if (task.expertRole === "research" || task.expertRole === "security") {
+        return ["coder", "planner", "fast"];
+    }
     if (task.expertRole === "coder" || task.expertRole === "test") return ["coder"];
     if (task.modelRole === "fast") return ["fast", "planner"];
     return [task.modelRole];
@@ -744,7 +746,17 @@ export function parsePlannerGraph(
     };
 }
 
-function fallbackTasks(mode: HermesMode): PlannerTask[] {
+function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
+    const normalizedObjective = objective.toLowerCase();
+    const interfaceWork = /\b(ui|ux|frontend|interface|canvas|graph|electron|desktop|react|css)\b/.test(
+        normalizedObjective,
+    );
+    const runtimeWork = /\b(runtime|backend|api|server|model|inference|sglang|service|database)\b/.test(
+        normalizedObjective,
+    );
+    const securityWork = /\b(access|permission|security|sensitive|encrypt|credential|approval|rbac)\b/.test(
+        normalizedObjective,
+    );
     const manager: PlannerTask = {
         id: "manager",
         title: "Plan and delegate",
@@ -764,7 +776,7 @@ function fallbackTasks(mode: HermesMode): PlannerTask[] {
     };
     const inspect: PlannerTask = {
         id: "inspect",
-        title: mode === "security_audit" ? "Inspect security boundary" : "Inspect project",
+        title: mode === "security_audit" ? "Inspect security boundary" : "Map project constraints",
         purpose: mode === "security_audit"
             ? "Collect repository evidence without changing project files."
             : "Collect the minimum repository evidence required for the objective.",
@@ -798,9 +810,67 @@ function fallbackTasks(mode: HermesMode): PlannerTask[] {
             timeoutMs: 90_000,
         },
     };
+    const parallelInspections: PlannerTask[] = [inspect];
+    if (mode !== "security_audit" && mode !== "chat" && interfaceWork) {
+        parallelInspections.push({
+            id: "inspect_interface",
+            title: "Map interface surface",
+            purpose: "Trace the exact interface components, state, and visual constraints affected by this prompt.",
+            kind: "inspect",
+            expertRole: "research",
+            modelRole: "fast",
+            dependsOn: ["manager"],
+            tools: ["list_directory", "read_file", "search_files", "git_diff"],
+            acceptanceCriteria: ["The implementation entry points and visual constraints are identified from local evidence."],
+            budget: {
+                maxInputTokens: 4_096,
+                maxOutputTokens: 1_024,
+                maxToolCalls: 10,
+                timeoutMs: 120_000,
+            },
+        });
+    }
+    if (mode !== "security_audit" && mode !== "chat" && runtimeWork) {
+        parallelInspections.push({
+            id: "inspect_runtime",
+            title: "Trace runtime boundary",
+            purpose: "Identify the local service, model-routing, and process boundaries needed by this prompt.",
+            kind: "inspect",
+            expertRole: "maintainer",
+            modelRole: "planner",
+            dependsOn: ["manager"],
+            tools: ["list_directory", "read_file", "search_files", "git_status", "git_diff"],
+            acceptanceCriteria: ["The runtime path and every affected consumer are identified before mutation."],
+            budget: {
+                maxInputTokens: 4_096,
+                maxOutputTokens: 1_024,
+                maxToolCalls: 12,
+                timeoutMs: 120_000,
+            },
+        });
+    }
+    if (mode !== "security_audit" && mode !== "chat" && securityWork) {
+        parallelInspections.push({
+            id: "inspect_policy",
+            title: "Classify sensitive actions",
+            purpose: "Separate normal autonomous work from actions that require an explicit security decision.",
+            kind: "inspect",
+            expertRole: "security",
+            modelRole: "planner",
+            dependsOn: ["manager"],
+            tools: ["read_file", "search_files", "git_diff"],
+            acceptanceCriteria: ["Approval boundaries are evidence-based and preserve explicit gates for sensitive actions."],
+            budget: {
+                maxInputTokens: 4_096,
+                maxOutputTokens: 1_024,
+                maxToolCalls: 10,
+                timeoutMs: 120_000,
+            },
+        });
+    }
     if (mode === "security_audit" || mode === "chat") {
-        critic.dependsOn = ["inspect"];
-        return [manager, inspect, critic];
+        critic.dependsOn = parallelInspections.map((task) => task.id);
+        return [manager, ...parallelInspections, critic];
     }
     const implement: PlannerTask = {
         id: "implement",
@@ -809,7 +879,7 @@ function fallbackTasks(mode: HermesMode): PlannerTask[] {
         kind: "implement",
         expertRole: "coder",
         modelRole: "coder",
-        dependsOn: ["inspect"],
+        dependsOn: parallelInspections.map((task) => task.id),
         tools: [
             "list_directory",
             "read_file",
@@ -854,7 +924,7 @@ function fallbackTasks(mode: HermesMode): PlannerTask[] {
         },
     };
     critic.dependsOn = ["verify"];
-    return [manager, inspect, implement, verify, critic];
+    return [manager, ...parallelInspections, implement, verify, critic];
 }
 
 export function createDeterministicFallbackGraph(
@@ -862,7 +932,7 @@ export function createDeterministicFallbackGraph(
 ): AgentExecutionGraph {
     const document: PlannerDocument = {
         schemaVersion: 1,
-        tasks: fallbackTasks(context.mode),
+        tasks: fallbackTasks(context.mode, context.objective),
     };
     return parsePlannerGraph(JSON.stringify(document), context);
 }

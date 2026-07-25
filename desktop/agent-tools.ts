@@ -50,7 +50,8 @@ export type AgentToolCall = {
 
 export type AgentCommandRisk = {
     level: "medium" | "high";
-    requiresApproval: true;
+    requiresApproval: boolean;
+    sensitive: boolean;
     reasons: string[];
 };
 
@@ -82,54 +83,75 @@ type ProjectRootIdentity = {
     inode: bigint;
 };
 
-const highRiskCommandPatterns: Array<{ pattern: RegExp; reason: string }> = [
+const highRiskCommandPatterns: Array<{
+    pattern: RegExp;
+    reason: string;
+    sensitive: boolean;
+}> = [
     {
         pattern: /(^|[\s;&|])(?:sudo|doas|su|osascript|launchctl|systemctl)(?=$|[\s;&|])/i,
         reason: "requests elevated privileges or changes system state",
+        sensitive: true,
     },
     {
         pattern: /(^|[\s;&|])(?:rm|rmdir|unlink|shred|dd|mkfs|diskutil|kill|pkill|killall)(?=$|[\s;&|])/i,
         reason: "can delete data, alter storage, or terminate processes",
+        sensitive: true,
     },
     {
-        pattern: /\bgit\s+(?:push|pull|fetch|clone|clean|reset\s+--hard|branch\s+-D|checkout\s+--)\b/i,
-        reason: "can access a remote or destructively rewrite repository state",
+        pattern: /\bgit\s+(?:push|clean|reset\s+--hard|branch\s+-D|checkout\s+--)\b/i,
+        reason: "can publish changes or destructively rewrite repository state",
+        sensitive: true,
+    },
+    {
+        pattern: /\bgit\s+(?:pull|fetch|clone)\b/i,
+        reason: "can access a remote and change the local checkout",
+        sensitive: false,
     },
     {
         pattern: /(^|[\s;&|])(?:curl|wget|ssh|scp|sftp|nc|ncat|telnet)(?=$|[\s;&|])/i,
         reason: "can access the network or transfer data",
+        sensitive: true,
     },
     {
         pattern: /\b(?:npm|pnpm|yarn|bun|pip|pip3|gem|cargo|go)\s+(?:add|install|get|update|upgrade|publish)\b/i,
         reason: "can install software, run package hooks, or publish artifacts",
+        sensitive: false,
     },
     {
         pattern: /(^|[\s;&|])(?:python3?|node|ruby|perl|php|bash|dash|fish|sh|zsh)\s+(?:-[a-z]*[ce]|--eval|--command)\b/i,
         reason: "can execute arbitrary interpreter or nested-shell code",
+        sensitive: false,
     },
     {
         pattern: /(^|[\s;&|])(?:cp|mv|chmod|chown|chgrp|chflags|ln|truncate|install|tee|open)(?=$|[\s;&|])/i,
         reason: "can alter files, permissions, links, or launch external applications",
+        sensitive: false,
     },
     {
         pattern: /(^|[\s;&|])(?:gh|aws|gcloud|az|kubectl|docker|podman|vercel|terraform)(?=$|[\s;&|])/i,
         reason: "can access remote infrastructure, credentials, or system services",
+        sensitive: true,
     },
     {
         pattern: /(^|[\s;&|])find\b[\s\S]*\s-delete(?:\s|$)/i,
         reason: "can recursively delete matched files",
+        sensitive: true,
     },
     {
         pattern: /(^|[\s;&|])(?:\.\.?\/|~\/|\$HOME\b|\/(?:Applications|Library|System|Users|Volumes|bin|dev|etc|opt|private|sbin|tmp|usr|var)\b)/,
         reason: "references a path outside the selected project boundary",
+        sensitive: true,
     },
     {
         pattern: /(?:^|[^<])(?:>>?|<<?)\s*\S/,
         reason: "contains shell redirection that can read or replace files",
+        sensitive: false,
     },
     {
         pattern: /(?:&&|\|\||;|\n|\r|\$\(|`)/,
         reason: "contains shell composition or command substitution",
+        sensitive: false,
     },
 ];
 
@@ -269,7 +291,8 @@ export const agentToolDefinitions = [
         function: {
             name: "run_command",
             description: [
-                "Run a bounded, non-interactive shell command in the selected project after required approval.",
+                "Run a bounded, non-interactive shell command in the selected project.",
+                "Normal project checks run directly; policy requests approval only for risky or sensitive actions.",
                 "For verification, prefer the project's declared test, lint, build, or static-check command.",
                 "Never launch a GUI application or interactive terminal program.",
             ].join(" "),
@@ -569,16 +592,16 @@ async function captureProcess(
 }
 
 export function classifyAgentCommandRisk(command: string): AgentCommandRisk {
-    const reasons = highRiskCommandPatterns
-        .filter(({ pattern }) => pattern.test(command))
-        .map(({ reason }) => reason);
+    const normalizedCommand = command.replace(/(["'])\1/g, "");
+    const matches = highRiskCommandPatterns.filter(({ pattern }) => pattern.test(normalizedCommand));
+    const reasons = matches.map(({ reason }) => reason);
     return {
-        level: "high",
-        requiresApproval: true,
-        reasons: [...new Set([
-            ...reasons,
-            "runs arbitrary repository code through a local shell",
-        ])],
+        level: matches.length > 0 ? "high" : "medium",
+        requiresApproval: matches.length > 0,
+        sensitive: matches.some((match) => match.sensitive),
+        reasons: reasons.length > 0
+            ? [...new Set(reasons)]
+            : ["runs a bounded command in the selected project"],
     };
 }
 

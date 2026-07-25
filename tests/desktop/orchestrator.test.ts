@@ -180,8 +180,8 @@ describe("pure local orchestration", () => {
         ]);
         expect(graph.tasks[0]?.status).toBe("ready");
         expect(graph.tasks.slice(1).every((task) => task.status === "queued")).toBe(true);
-        expect(graph.tasks.find((task) => task.id === "manager")?.modelId).toBe("planner-active");
-        expect(graph.tasks.find((task) => task.id === "inspect")?.modelId).toBe("planner-active");
+        expect(graph.tasks.find((task) => task.id === "manager")?.modelId).toBe("coder");
+        expect(graph.tasks.find((task) => task.id === "inspect")?.modelId).toBe("coder");
         expect(graph.tasks.find((task) => task.id === "implement")?.modelId).toBe("coder");
         expect(graph.edges).toEqual([
             { id: "edge_manager_inspect", source: "manager", target: "inspect", kind: "delegates" },
@@ -376,7 +376,7 @@ describe("pure local orchestration", () => {
         expect(security.tasks.flatMap((task) => task.tools)).not.toContain("apply_patch");
     });
 
-    test("requires a planner model for the independent critic", () => {
+    test("routes the independent critic to the stable code-capable model", () => {
         const criticTask: Pick<AgentTask, "expertRole" | "modelRole" | "budget"> = {
             expertRole: "critic",
             modelRole: "planner",
@@ -390,11 +390,12 @@ describe("pure local orchestration", () => {
         expect(routeModelForTask(criticTask, [
             model({ id: "fast-only", role: "fast" }),
             model({ id: "coder-only", role: "coder" }),
-        ])).toBeNull();
+        ])?.id).toBe("coder-only");
         expect(routeModelForTask(criticTask, [
             model({ id: "planner-ready", role: "planner" }),
+            model({ id: "coder-ready", role: "coder" }),
             model({ id: "fast-active", role: "fast", active: true, state: "running" }),
-        ])?.id).toBe("planner-ready");
+        ])?.id).toBe("coder-ready");
     });
 
     test("creates deterministic, policy-valid fallback graphs for each mode", () => {

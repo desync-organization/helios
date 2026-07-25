@@ -56,6 +56,7 @@ function ToolTraceRow({ trace }: { trace: AgentToolTrace }): JSX.Element {
                     </span>
                     <span className="tool-trace-name">{toolLabel(trace.name)}</span>
                     <span className="tool-trace-summary">{trace.summary}</span>
+                    <span className="tool-trace-model">{trace.modelName}</span>
                     <span className="tool-trace-status">{statusLabel(trace.status)}</span>
                     {duration && <span className="tool-trace-duration">{duration}</span>}
                 </summary>
@@ -64,6 +65,10 @@ function ToolTraceRow({ trace }: { trace: AgentToolTrace }): JSX.Element {
                         <div>
                             <dt>Task</dt>
                             <dd><code>{trace.taskId}</code></dd>
+                        </div>
+                        <div>
+                            <dt>Model</dt>
+                            <dd>{trace.modelName} · <code>{trace.modelId}</code></dd>
                         </div>
                         <div>
                             <dt>Started</dt>
@@ -225,7 +230,7 @@ export function ToolTimeline({
     return (
         <section className="tool-timeline" aria-labelledby={headingId}>
             <header className="tool-timeline-heading">
-                <h3 id={headingId}>Agent activity</h3>
+                <h3 id={headingId}>Live execution activity</h3>
                 <span>{traces.length} TOOL {traces.length === 1 ? "CALL" : "CALLS"}</span>
             </header>
 

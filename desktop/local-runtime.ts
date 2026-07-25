@@ -65,7 +65,7 @@ import {
 const DOWNLOAD_SAFETY_MARGIN_BYTES = 512 * 1024 ** 2;
 const DOWNLOAD_PROGRESS_INTERVAL_MS = 250;
 const DOWNLOAD_MAX_ATTEMPTS = 4;
-const MODEL_START_TIMEOUT_MS = 120_000;
+const MODEL_START_TIMEOUT_MS = 300_000;
 const MODEL_STOP_TIMEOUT_MS = 5_000;
 const MAX_PROMPT_CHARS = 32_768;
 const MAX_HISTORY_MESSAGES = 24;
@@ -133,7 +133,7 @@ type ChatCompletionChunk = {
     };
 };
 
-type LlamaMessage = {
+type LocalModelMessage = {
     role: "system" | "user" | "assistant" | "tool";
     content: string | null;
     tool_calls?: WorkspaceToolCall[];
@@ -169,6 +169,9 @@ type InstalledModelManifest = {
     version: number;
     modelId: string;
     fileName: string;
+    repository: string;
+    revision: string;
+    artifactFormat: "mlx";
     sizeBytes: number;
     sha256: string;
     executionLocation: string;
@@ -536,15 +539,15 @@ export function firstTurnTools(
 }
 
 export async function projectMessagesForBudget(
-    messages: readonly LlamaMessage[],
+    messages: readonly LocalModelMessage[],
     maxInputTokens: number,
-    countTokens: (candidate: readonly LlamaMessage[]) => Promise<number>,
-): Promise<{ messages: LlamaMessage[]; promptTokens: number }> {
+    countTokens: (candidate: readonly LocalModelMessage[]) => Promise<number>,
+): Promise<{ messages: LocalModelMessage[]; promptTokens: number }> {
     if (!Number.isSafeInteger(maxInputTokens) || maxInputTokens <= 0) {
         throw new Error("The validated input-context budget is invalid.");
     }
     const base = messages.slice(0, 2);
-    const turns: LlamaMessage[][] = [];
+    const turns: LocalModelMessage[][] = [];
     for (let index = 2; index < messages.length; index += 2) {
         turns.push(messages.slice(index, index + 2));
     }
@@ -581,6 +584,23 @@ function dependencyClosure(tasks: readonly AgentTask[], taskId: string): Set<str
 export function parseStrictCriticVerdict(
     output: string,
 ): "PASS" | "REVISE" | "BLOCKED" | null {
+    try {
+        const parsed = JSON.parse(output) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const record = parsed as Record<string, unknown>;
+            const keys = Object.keys(record).sort().join(",");
+            if (
+                keys === "reason,verdict"
+                && ["PASS", "REVISE", "BLOCKED"].includes(String(record.verdict))
+                && typeof record.reason === "string"
+                && record.reason.trim().length > 0
+            ) {
+                return record.verdict as "PASS" | "REVISE" | "BLOCKED";
+            }
+        }
+    } catch {
+        // Accept the legacy first-line protocol for persisted runs.
+    }
     const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     const firstLine = lines[0]?.toUpperCase() ?? "";
     const match = /^VERDICT: (PASS|REVISE|BLOCKED)$/.exec(firstLine);
@@ -1252,15 +1272,35 @@ export function plannerGraphResponseFormat(): Record<string, unknown> {
     };
 }
 
-async function executablePath(): Promise<string | null> {
+export function criticVerdictResponseFormat(): Record<string, unknown> {
+    return {
+        type: "json_schema",
+        json_schema: {
+            name: "helios_critic_verdict",
+            strict: true,
+            schema: {
+                type: "object",
+                properties: {
+                    verdict: {
+                        type: "string",
+                        enum: ["PASS", "REVISE", "BLOCKED"],
+                    },
+                    reason: {
+                        type: "string",
+                        minLength: 1,
+                    },
+                },
+                required: ["verdict", "reason"],
+                additionalProperties: false,
+            },
+        },
+    };
+}
+
+async function sglangPythonPath(runtimePath: string): Promise<string | null> {
     const candidates = [
-        "/opt/homebrew/bin/llama-server",
-        "/usr/local/bin/llama-server",
-        "/usr/bin/llama-server",
-        ...String(process.env.PATH ?? "")
-            .split(path.delimiter)
-            .filter(Boolean)
-            .map((directory) => path.join(directory, "llama-server")),
+        path.join(runtimePath, "sglang", ".venv", "bin", "python"),
+        path.join(runtimePath, "sglang", ".venv", "Scripts", "python.exe"),
     ];
     for (const candidate of [...new Set(candidates)]) {
         try {
@@ -1383,7 +1423,7 @@ export class LocalHeliosRuntime {
     private projectTools: LocalAgentTools | null = null;
     private accessMode: AgentAccessMode = "project";
     private eventSequence = 0;
-    private llamaServerPath: string | null = null;
+    private sglangPythonPath: string | null = null;
     private chatServer: ManagedServer | null = null;
     private embeddingServer: ManagedServer | null = null;
     private initialized = false;
@@ -1428,14 +1468,14 @@ export class LocalHeliosRuntime {
         await this.removeStaleRuntimeTokens();
         await this.restoreDesktopSettings();
         this.projectTools = new LocalAgentTools(this.projectPath);
-        this.llamaServerPath = await executablePath();
+        this.sglangPythonPath = await sglangPythonPath(this.runtimePath);
         this.initialized = true;
         this.log(
             "desktop",
             "info",
-            this.llamaServerPath
-                ? `Local llama.cpp runtime found at ${this.llamaServerPath}.`
-                : "llama-server was not found. Install llama.cpp before starting inference.",
+            this.sglangPythonPath
+                ? `Managed SGLang runtime found at ${this.sglangPythonPath}.`
+                : "SGLang is not installed in the managed Helios runtime directory.",
         );
         await this.refreshInstalledStates();
         return this.emitSnapshot();
@@ -1587,7 +1627,7 @@ export class LocalHeliosRuntime {
     ): Promise<RuntimeSnapshot> {
         this.assertInitialized();
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-        if (!this.llamaServerPath) throw new Error("llama-server is not installed or executable.");
+        if (!this.sglangPythonPath) throw new Error("The managed SGLang runtime is not installed.");
         const model = getLocalModelDefinition(safeModelId(rawModelId));
         const modelPath = this.modelFilePath(model);
         await access(modelPath, fsConstants.R_OK).catch(() => {
@@ -1619,12 +1659,12 @@ export class LocalHeliosRuntime {
     async startAllServices(): Promise<RuntimeSnapshot> {
         this.assertInitialized();
         this.assertNoActiveAgentRun("restart local services");
-        if (!this.llamaServerPath) throw new Error("llama-server is not installed or executable.");
+        if (!this.sglangPythonPath) throw new Error("The managed SGLang runtime is not installed.");
         await this.refreshInstalledStates();
         const installed = await this.models();
-        const preferredChat = installed.find((model) => model.id === "hermes-triage-4b" && model.state !== "missing")
-            ?? installed.find((model) => model.id === "hermes-coder-7b" && model.state !== "missing")
-            ?? installed.find((model) => model.id === "hermes-web-1b" && model.state !== "missing")
+        const preferredChat = installed.find((model) => model.id === "hermes-coder-1-5b" && model.state !== "missing")
+            ?? installed.find((model) => model.id === "hermes-planner-1-7b" && model.state !== "missing")
+            ?? installed.find((model) => model.id === "hermes-triage-0-6b" && model.state !== "missing")
             ?? installed.find((model) => model.role !== "embedding" && model.state !== "missing");
         if (!preferredChat) throw new Error("Download at least one chat model before starting the runtime.");
         await this.startModelForAgent(preferredChat.id);
@@ -1750,6 +1790,9 @@ export class LocalHeliosRuntime {
                 temperature: 0.35,
                 top_p: 0.9,
                 max_tokens: 2_048,
+                chat_template_kwargs: {
+                    enable_thinking: false,
+                },
                 messages: [
                     {
                         role: "system",
@@ -1790,42 +1833,24 @@ export class LocalHeliosRuntime {
 
     private async countLocalPromptTokens(
         server: ManagedServer,
-        messages: readonly LlamaMessage[],
+        messages: readonly LocalModelMessage[],
         signal: AbortSignal,
     ): Promise<number> {
         const headers = {
             "Authorization": `Bearer ${server.apiToken}`,
             "Content-Type": "application/json",
         };
-        const templateResponse = await fetch(`http://127.0.0.1:${server.port}/apply-template`, {
+        const serializedPrompt = messages
+            .map((message) => `<|${message.role}|>\n${message.content}`)
+            .join("\n");
+        const tokenizeResponse = await fetch(`http://127.0.0.1:${server.port}/v1/tokenize`, {
             method: "POST",
             signal,
             headers,
             body: JSON.stringify({
-                messages,
-                add_generation_prompt: true,
-            }),
-        });
-        if (!templateResponse.ok) {
-            const detail = await templateResponse.text().catch(() => "");
-            throw new Error(
-                `Local prompt-template validation failed (${templateResponse.status})${
-                    detail ? `: ${detail.slice(0, 240)}` : "."
-                }`,
-            );
-        }
-        const templatePayload = await templateResponse.json() as { prompt?: unknown };
-        if (typeof templatePayload.prompt !== "string") {
-            throw new Error("Local prompt-template validation returned no prompt.");
-        }
-        const tokenizeResponse = await fetch(`http://127.0.0.1:${server.port}/tokenize`, {
-            method: "POST",
-            signal,
-            headers,
-            body: JSON.stringify({
-                content: templatePayload.prompt,
-                add_special: false,
-                with_pieces: false,
+                model: server.modelId,
+                prompt: serializedPrompt,
+                add_special_tokens: true,
             }),
         });
         if (!tokenizeResponse.ok) {
@@ -1836,16 +1861,22 @@ export class LocalHeliosRuntime {
                 }`,
             );
         }
-        const tokenizePayload = await tokenizeResponse.json() as { tokens?: unknown };
-        if (!Array.isArray(tokenizePayload.tokens)) {
+        const tokenizePayload = await tokenizeResponse.json() as {
+            count?: unknown;
+            tokens?: unknown;
+        };
+        const tokenCount = typeof tokenizePayload.count === "number"
+            ? tokenizePayload.count
+            : Array.isArray(tokenizePayload.tokens) ? tokenizePayload.tokens.length : null;
+        if (tokenCount === null) {
             throw new Error("Local prompt-token validation returned no token sequence.");
         }
-        return tokenizePayload.tokens.length;
+        return tokenCount + messages.length * 16;
     }
 
     private async completeLocalModel(
         modelId: string,
-        messages: LlamaMessage[],
+        messages: LocalModelMessage[],
         signal: AbortSignal,
         options: {
             maxTokens: number;
@@ -1870,20 +1901,52 @@ export class LocalHeliosRuntime {
             selectedTools.has(definition.function.name)
         ));
         const constrainedAction = definitions.length > 0;
-        const actionInstruction = options.requireTool
-            ? "Choose one granted tool action. Return only the JSON object required by the response schema."
-            : "Choose one granted tool action, or finish_task when this task has exact evidence. Return only the JSON object required by the response schema.";
+        const desiredResponseFormat = constrainedAction
+            ? agentActionResponseFormat(
+                definitions.map((definition) => definition.function.name),
+                options.requireTool === true,
+            )
+            : options.responseFormat;
+        const jsonSchemaRecord = desiredResponseFormat?.json_schema;
+        const jsonSchema = jsonSchemaRecord
+            && typeof jsonSchemaRecord === "object"
+            && !Array.isArray(jsonSchemaRecord)
+            && "schema" in jsonSchemaRecord
+            ? (jsonSchemaRecord as { schema: unknown }).schema
+            : desiredResponseFormat;
+        const responseFormatName = jsonSchemaRecord
+            && typeof jsonSchemaRecord === "object"
+            && !Array.isArray(jsonSchemaRecord)
+            && "name" in jsonSchemaRecord
+            ? String((jsonSchemaRecord as { name: unknown }).name)
+            : "";
+        const schemaInstruction = desiredResponseFormat
+            ? [
+                constrainedAction
+                    ? options.requireTool
+                        ? "Choose exactly one granted tool action."
+                        : "Choose one granted tool action, or finish_task when exact evidence is sufficient."
+                    : "Return the requested structured result.",
+                "Return exactly one JSON object and no surrounding text.",
+                `Strict response schema: ${JSON.stringify(jsonSchema)}`,
+                ...(responseFormatName === "helios_critic_verdict"
+                    ? [
+                        "Valid example: {\"verdict\":\"PASS\",\"reason\":\"Every acceptance criterion is supported by the declared evidence.\"}",
+                    ]
+                    : []),
+            ].join(" ")
+            : null;
         const finalMessage = messages.at(-1);
-        const constrainedMessages = constrainedAction && finalMessage?.role === "user"
+        const constrainedMessages = schemaInstruction && finalMessage?.role === "user"
             ? [
                 ...messages.slice(0, -1),
                 {
                     ...finalMessage,
-                    content: `${finalMessage.content}\n\n${actionInstruction}`,
+                    content: `${finalMessage.content}\n\n${schemaInstruction}`,
                 },
             ]
-            : constrainedAction
-                ? [...messages, { role: "user" as const, content: actionInstruction }]
+            : schemaInstruction
+                ? [...messages, { role: "user" as const, content: schemaInstruction }]
                 : messages;
         const projected = options.maxInputTokens === undefined
             ? {
@@ -1905,7 +1968,7 @@ export class LocalHeliosRuntime {
         this.log(
             "hermes",
             "info",
-            `Submitting ${constrainedAction ? "tool-constrained" : options.responseFormat ? "schema-constrained" : "text"} inference to ${modelId}.`,
+            `Submitting ${desiredResponseFormat ? "strictly parsed JSON" : "text"} inference to ${modelId}.`,
         );
         const requestBody = JSON.stringify({
             model: modelId,
@@ -1913,15 +1976,10 @@ export class LocalHeliosRuntime {
             temperature: options.temperature,
             top_p: 0.9,
             max_tokens: options.maxTokens,
+            chat_template_kwargs: {
+                enable_thinking: false,
+            },
             messages: projected.messages,
-            ...(constrainedAction ? {
-                response_format: agentActionResponseFormat(
-                    definitions.map((definition) => definition.function.name),
-                    options.requireTool === true,
-                ),
-            } : options.responseFormat ? {
-                response_format: options.responseFormat,
-            } : {}),
         });
         this.log("hermes", "info", `Prepared ${requestBody.length} bytes for ${modelId}.`);
         const response = await fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
@@ -2572,7 +2630,7 @@ export class LocalHeliosRuntime {
                 "You are an independent Hermes critic in a fresh local context.",
                 "Review only the declared task objective, acceptance criteria, artifacts, and exact tool evidence.",
                 "Do not assume unreported commands or edits succeeded.",
-                "Your first line must be exactly VERDICT: PASS, VERDICT: REVISE, or VERDICT: BLOCKED.",
+                "Return exactly one JSON object with a verdict of PASS, REVISE, or BLOCKED and one concise reason.",
                 "PASS requires the objective and every acceptance criterion to be supported by evidence.",
                 "REVISE must name one concrete correction. BLOCKED must name missing or failed evidence.",
             ].join(" ")
@@ -2609,7 +2667,7 @@ export class LocalHeliosRuntime {
                     "Never use open, xdg-open, start, an editor, a pager, or another GUI/interactive command.",
                 ] : []),
             ].join(" ");
-        const messages: LlamaMessage[] = [
+        const messages: LocalModelMessage[] = [
             { role: "system", content: systemPrompt },
             {
                 role: "user",
@@ -2790,6 +2848,9 @@ export class LocalHeliosRuntime {
                         requireTool ? 512 : task.kind === "review" ? 768 : 1_024,
                     ),
                     temperature: task.kind === "review" ? 0.05 : 0.15,
+                    responseFormat: task.kind === "review"
+                        ? criticVerdictResponseFormat()
+                        : undefined,
                     tools: firstTurnTools(
                         task,
                         request.prompt,
@@ -2964,6 +3025,8 @@ export class LocalHeliosRuntime {
                             runId: request.requestId,
                             taskId: task.id,
                             name: "read_file",
+                            modelId: task.modelId ?? "unassigned",
+                            modelName: task.modelName ?? task.modelId ?? "Unassigned model",
                             status: "succeeded",
                             summary: "Refresh package.json after command",
                             input: "{\"path\":\"package.json\"}",
@@ -3077,6 +3140,8 @@ export class LocalHeliosRuntime {
             runId: request.requestId,
             taskId: task.id,
             name: toolCall.function.name,
+            modelId: task.modelId ?? "unassigned",
+            modelName: task.modelName ?? task.modelId ?? "Unassigned model",
             status: "queued",
             summary: descriptor.label,
             input: toolCall.function.arguments,
@@ -3106,10 +3171,14 @@ export class LocalHeliosRuntime {
         if (toolCall.function.name === "run_command") {
             risk = classifyAgentCommandRisk(descriptor.command ?? "");
         }
-        const approvalRequired = toolCall.function.name === "run_command" || (
-            request.accessMode === "ask"
-            && mutatingAgentTools.has(toolCall.function.name)
-        );
+        const approvalRequired = request.accessMode === "ask"
+            ? (
+                toolCall.function.name === "run_command"
+                || mutatingAgentTools.has(toolCall.function.name)
+            )
+            : request.accessMode === "project"
+                ? toolCall.function.name === "run_command" && Boolean(risk?.requiresApproval)
+                : toolCall.function.name === "run_command" && Boolean(risk?.sensitive);
         const approvalKey = toolCall.function.name === "run_command" || risk?.level === "high"
             ? `${toolCall.function.name}:${trace.inputDigest}`
             : toolCall.function.name;
@@ -3401,34 +3470,64 @@ export class LocalHeliosRuntime {
         return path.join(this.modelsPath, `${model.id}.json`);
     }
 
-    private acceptedArtifacts(model: LocalModelDefinition): Array<{ sizeBytes: number; sha256: string }> {
-        return [
-            { sizeBytes: model.sizeBytes, sha256: model.sha256 },
-            ...(model.acceptedLocalArtifacts ?? []).map((artifact) => ({
-                sizeBytes: artifact.sizeBytes,
-                sha256: artifact.sha256,
-            })),
-        ];
-    }
-
     private async readInstalledManifest(model: LocalModelDefinition): Promise<InstalledModelManifest> {
         const manifest = JSON.parse(
             await readFile(this.modelManifestPath(model), "utf8"),
         ) as Partial<InstalledModelManifest>;
-        const artifactIsApproved = this.acceptedArtifacts(model).some((artifact) => (
-            artifact.sizeBytes === manifest.sizeBytes
-            && artifact.sha256 === manifest.sha256
-        ));
         if (
             manifest.version !== 1
             || manifest.modelId !== model.id
             || manifest.fileName !== model.fileName
+            || manifest.repository !== model.repository
+            || manifest.revision !== model.revision
+            || manifest.artifactFormat !== model.artifactFormat
             || manifest.executionLocation !== "local"
-            || !artifactIsApproved
+            || manifest.sizeBytes !== model.sizeBytes
+            || manifest.sha256 !== model.sha256
         ) {
             throw new Error("Installed model manifest does not match an approved artifact.");
         }
         return manifest as InstalledModelManifest;
+    }
+
+    private async modelDirectoryIntegrity(
+        directoryPath: string,
+        signal?: AbortSignal,
+    ): Promise<{ sizeBytes: number; sha256: string }> {
+        const files: Array<{ absolutePath: string; relativePath: string }> = [];
+        const pending = [directoryPath];
+        while (pending.length > 0) {
+            if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+            const current = pending.pop();
+            if (!current) break;
+            const entries = await readdir(current, { withFileTypes: true });
+            for (const entry of entries) {
+                if (entry.name === ".cache") continue;
+                const absolutePath = path.join(current, entry.name);
+                if (entry.isSymbolicLink()) {
+                    throw new Error("Model repositories cannot contain symbolic links.");
+                }
+                if (entry.isDirectory()) {
+                    pending.push(absolutePath);
+                } else if (entry.isFile()) {
+                    files.push({
+                        absolutePath,
+                        relativePath: path.relative(directoryPath, absolutePath),
+                    });
+                }
+            }
+        }
+        files.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+        const treeHash = createHash("sha256");
+        let sizeBytes = 0;
+        for (const file of files) {
+            if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+            const details = await stat(file.absolutePath);
+            const digest = await this.hashFile(file.absolutePath, signal);
+            sizeBytes += details.size;
+            treeHash.update(`${file.relativePath}\0${details.size}\0${digest}\n`);
+        }
+        return { sizeBytes, sha256: treeHash.digest("hex") };
     }
 
     private async verifyInstalledModel(
@@ -3443,12 +3542,15 @@ export class LocalHeliosRuntime {
         try {
             const manifest = await this.readInstalledManifest(model);
             const details = await stat(this.modelFilePath(model));
-            if (!details.isFile() || details.size !== manifest.sizeBytes) {
-                throw new Error("Installed model size does not match its verified manifest.");
+            if (!details.isDirectory()) {
+                throw new Error("Installed model repository is not a directory.");
             }
-            const digest = await this.hashFile(this.modelFilePath(model), signal);
-            if (digest !== manifest.sha256) {
-                throw new Error("Installed model failed its pre-launch SHA-256 check.");
+            const integrity = await this.modelDirectoryIntegrity(this.modelFilePath(model), signal);
+            if (
+                integrity.sizeBytes !== manifest.sizeBytes
+                || integrity.sha256 !== manifest.sha256
+            ) {
+                throw new Error("Installed model failed its pre-launch repository integrity check.");
             }
             this.log("models", "info", `${model.name} passed its pre-launch integrity check.`);
         } catch (error) {
@@ -3480,12 +3582,12 @@ export class LocalHeliosRuntime {
                 return;
             }
             try {
-                const manifest = await this.readInstalledManifest(model);
-                if (!details.isFile() || details.size !== manifest.sizeBytes) {
+                await this.readInstalledManifest(model);
+                if (!details.isDirectory()) {
                     this.modelStatuses.set(model.id, {
                         state: "error",
                         progress: 0,
-                        message: "Installed file has an unexpected size",
+                        message: "Installed repository has an unexpected type",
                         error: "Model integrity metadata does not match the pinned release.",
                     });
                     return;
@@ -3518,7 +3620,7 @@ export class LocalHeliosRuntime {
             };
             let installedBytes = 0;
             try {
-                installedBytes = (await stat(this.modelFilePath(model))).size;
+                installedBytes = (await this.readInstalledManifest(model)).sizeBytes;
             } catch {
                 // Missing models report zero installed bytes.
             }
@@ -3573,21 +3675,12 @@ export class LocalHeliosRuntime {
             },
             {
                 id: "model-server",
-                name: "llama.cpp chat server",
+                name: "SGLang inference server",
                 state: this.chatServer?.state ?? "stopped",
                 detail: this.chatServer
                     ? `${this.chatServer.modelId} · 127.0.0.1:${this.chatServer.port}`
-                    : this.llamaServerPath ? "Installed · waiting for a model" : "llama-server not found",
+                    : this.sglangPythonPath ? "Managed runtime installed · waiting for a model" : "SGLang runtime not installed",
                 ...(this.chatServer?.process.pid ? { pid: this.chatServer.process.pid } : {}),
-            },
-            {
-                id: "embedding-index",
-                name: "Embedding server",
-                state: this.embeddingServer?.state ?? "stopped",
-                detail: this.embeddingServer
-                    ? `${this.embeddingServer.modelId} · 127.0.0.1:${this.embeddingServer.port}`
-                    : "Starts when the pinned embedding model is installed",
-                ...(this.embeddingServer?.process.pid ? { pid: this.embeddingServer.process.pid } : {}),
             },
         ];
         return {
@@ -3597,7 +3690,7 @@ export class LocalHeliosRuntime {
             workspacePath: this.workspacePath,
             projectPath: this.projectPath,
             accessMode: this.accessMode,
-            llamaServerPath: this.llamaServerPath,
+            sglangPythonPath: this.sglangPythonPath,
             activeModelId: this.chatServer?.state === "ready" ? this.chatServer.modelId : null,
             services,
             models: await this.models(),
@@ -3621,7 +3714,106 @@ export class LocalHeliosRuntime {
         void this.emitSnapshot();
     }
 
+    private async performManagedModelDownload(
+        model: LocalModelDefinition,
+        signal: AbortSignal,
+    ): Promise<RuntimeSnapshot> {
+        if (!this.sglangPythonPath) {
+            throw new Error("Install the managed SGLang runtime before downloading MLX models.");
+        }
+        const filesystem = await statfs(this.modelsPath);
+        if (filesystem.bavail * filesystem.bsize < model.sizeBytes + DOWNLOAD_SAFETY_MARGIN_BYTES) {
+            throw new Error("Not enough free disk space for this model and the safety margin.");
+        }
+        const targetPath = this.modelFilePath(model);
+        const temporaryPath = `${targetPath}.download`;
+        await mkdir(temporaryPath, { recursive: true, mode: 0o700 });
+        this.setModelStatus(model.id, {
+            state: "downloading",
+            progress: 8,
+            message: `Downloading pinned ${model.repository}@${model.revision.slice(0, 12)}`,
+        });
+        this.log("models", "info", `Downloading the pinned MLX repository for ${model.name}.`);
+        const downloadProgram = [
+            "from huggingface_hub import snapshot_download",
+            "import sys",
+            "snapshot_download(",
+            "repo_id=sys.argv[1],",
+            "revision=sys.argv[2],",
+            "local_dir=sys.argv[3],",
+            ")",
+        ].join("\n");
+        const child = spawn(this.sglangPythonPath, [
+            "-c",
+            downloadProgram,
+            model.repository,
+            model.revision,
+            temporaryPath,
+        ], {
+            cwd: this.runtimePath,
+            env: {
+                HOME: homedir(),
+                PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                PYTHONUNBUFFERED: "1",
+                TMPDIR: this.runtimePath,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stderr = "";
+        child.stderr?.on("data", (chunk: Buffer) => {
+            stderr = `${stderr}${chunk.toString("utf8")}`.slice(-4_000);
+        });
+        const abortDownload = (): void => {
+            child.kill("SIGTERM");
+        };
+        signal.addEventListener("abort", abortDownload, { once: true });
+        const exitCode = await new Promise<number | null>((resolve, reject) => {
+            child.once("error", reject);
+            child.once("close", resolve);
+        }).finally(() => signal.removeEventListener("abort", abortDownload));
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        if (exitCode !== 0) {
+            throw new Error(`Pinned model download failed${stderr ? `: ${stderr.slice(-1_000)}` : "."}`);
+        }
+        this.setModelStatus(model.id, {
+            state: "verifying",
+            progress: 99,
+            message: "Verifying every file in the pinned repository",
+        });
+        await rm(path.join(temporaryPath, ".cache"), { recursive: true, force: true });
+        const integrity = await this.modelDirectoryIntegrity(temporaryPath, signal);
+        if (
+            integrity.sizeBytes !== model.sizeBytes
+            || integrity.sha256 !== model.sha256
+        ) {
+            throw new Error("Downloaded model repository failed its pinned tree-integrity check.");
+        }
+        await rename(temporaryPath, targetPath);
+        await writeJsonAtomically(this.modelManifestPath(model), {
+            version: 1,
+            modelId: model.id,
+            repository: model.repository,
+            revision: model.revision,
+            artifactFormat: model.artifactFormat,
+            fileName: model.fileName,
+            sizeBytes: integrity.sizeBytes,
+            sha256: integrity.sha256,
+            verifiedAt: new Date().toISOString(),
+            executionLocation: "local",
+        });
+        this.setModelStatus(model.id, {
+            state: "installed",
+            progress: 100,
+            message: "Pinned MLX repository verified and installed",
+        });
+        this.log("models", "info", `${model.name} passed its pinned repository integrity check.`);
+        return this.emitSnapshot();
+    }
+
     private async performDownload(model: LocalModelDefinition, signal: AbortSignal): Promise<RuntimeSnapshot> {
+        if (model.artifactFormat === "mlx") {
+            return this.performManagedModelDownload(model, signal);
+        }
         if (!isTrustedModelUrl(model.sourceUrl)) throw new Error("The pinned model source is not trusted.");
         const targetPath = this.modelFilePath(model);
         const temporaryPath = `${targetPath}.part`;
@@ -3835,8 +4027,12 @@ export class LocalHeliosRuntime {
         embedding: boolean,
         signal?: AbortSignal,
     ): Promise<ManagedServer> {
-        if (!this.llamaServerPath) throw new Error("llama-server is unavailable.");
+        if (!this.sglangPythonPath) throw new Error("The managed SGLang runtime is unavailable.");
         const port = await freeLoopbackPort();
+        // SGLang validates its derived gRPC port even when gRPC is disabled.
+        // macOS ephemeral HTTP ports can be high enough that `port + 10000`
+        // exceeds 65535, so provide a separate valid fallback explicitly.
+        const grpcPort = port > 10_000 ? port - 10_000 : port + 10_000;
         const apiToken = randomBytes(32).toString("hex");
         const tokenPath = path.join(this.runtimePath, `${embedding ? "embedding" : "chat"}-${port}.token`);
         await writeFile(tokenPath, `${apiToken}\n`, { encoding: "utf8", mode: 0o600 });
@@ -3846,42 +4042,46 @@ export class LocalHeliosRuntime {
             message: "Loading into unified memory",
         });
         const args = [
-            "--model",
+            "-m",
+            "sglang.launch_server",
+            "--model-path",
             this.modelFilePath(model),
-            "--alias",
+            "--served-model-name",
             model.id,
             "--host",
             "127.0.0.1",
             "--port",
             String(port),
-            "--ctx-size",
+            "--context-length",
             String(model.contextTokens),
-            "--threads",
-            "8",
-            "--n-gpu-layers",
-            "all",
-            "--flash-attn",
-            "on",
-            "--metrics",
-            "--no-ui",
-            "--jinja",
-            "--log-disable",
-            ...(model.id === "hermes-triage-4b" && !embedding ? [
-                "--reasoning",
-                "off",
-                "--reasoning-budget",
-                "0",
-            ] : []),
-            "--api-key-file",
-            tokenPath,
-            ...(embedding ? ["--embedding", "--pooling", "cls"] : []),
+            "--load-format",
+            "auto",
+            // SGLang's generic Hugging Face validator does not recognize the
+            // native MLX 4-bit metadata. The MLX runner still reads the pinned
+            // on-disk config directly through mlx-lm.
+            "--json-model-override-args",
+            "{\"quantization_config\":null}",
+            "--device",
+            process.platform === "darwin" ? "mps" : "cpu",
+            "--disable-cuda-graph",
+            "--api-key",
+            apiToken,
+            ...(embedding ? ["--is-embedding"] : []),
         ];
-        const child = spawn(this.llamaServerPath, args, {
-            cwd: this.runtimePath,
+        const child = spawn(this.sglangPythonPath, args, {
+            // Do not launch from runtimePath: its `sglang/` source checkout would
+            // shadow the installed package as an empty namespace package.
+            cwd: path.dirname(this.sglangPythonPath),
             env: {
+                HOME: homedir(),
                 NODE_ENV: "production",
                 PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                PYTHONUNBUFFERED: "1",
+                HF_HUB_OFFLINE: "1",
+                SGLANG_USE_MLX: "1",
+                SGLANG_GRPC_PORT: String(grpcPort),
                 TMPDIR: this.runtimePath,
+                TOKENIZERS_PARALLELISM: "false",
             },
             stdio: ["ignore", "pipe", "pipe"],
         });
@@ -3900,7 +4100,7 @@ export class LocalHeliosRuntime {
             void rm(tokenPath, { force: true });
             if (server.state !== "error" && code !== 0 && signal !== "SIGTERM") {
                 server.state = "error";
-                this.log("llama.cpp", "error", `${label} server exited (${code ?? signal ?? "unknown"}).`);
+                this.log("sglang", "error", `${label} server exited (${code ?? signal ?? "unknown"}).`);
             } else if (server.state !== "error") {
                 server.state = "stopped";
             }
@@ -3908,7 +4108,7 @@ export class LocalHeliosRuntime {
         });
         child.once("error", (error) => {
             server.state = "error";
-            this.log("llama.cpp", "error", error.message);
+            this.log("sglang", "error", error.message);
         });
         await this.waitForServer(server, signal).catch(async (error) => {
             server.state = "error";
@@ -3927,7 +4127,7 @@ export class LocalHeliosRuntime {
             progress: 100,
             message: `Running on 127.0.0.1:${port}`,
         });
-        this.log("llama.cpp", "info", `${model.name} is ready on a private loopback port.`);
+        this.log("sglang", "info", `${model.name} is ready on a private loopback port.`);
         return server;
     }
 
@@ -3941,7 +4141,7 @@ export class LocalHeliosRuntime {
             const sanitized = line
                 .replace(/[a-f0-9]{64}/gi, "[redacted-token]")
                 .slice(0, 500);
-            this.log("llama.cpp", "info", `${label}: ${sanitized}`);
+            this.log("sglang", "info", `${label}: ${sanitized}`);
         }
     }
 
@@ -3950,7 +4150,7 @@ export class LocalHeliosRuntime {
         while (Date.now() - startedAt < MODEL_START_TIMEOUT_MS) {
             if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
             if (server.process.exitCode !== null || server.state === "error") {
-                throw new Error("llama.cpp exited before becoming ready.");
+                throw new Error("SGLang exited before becoming ready.");
             }
             try {
                 const response = await fetch(`http://127.0.0.1:${server.port}/health`, {
@@ -3963,7 +4163,7 @@ export class LocalHeliosRuntime {
             }
             await delay(300);
         }
-        throw new Error("llama.cpp did not become ready before the startup deadline.");
+        throw new Error("SGLang did not become ready before the startup deadline.");
     }
 
     private async stopManagedServer(server: ManagedServer | null): Promise<void> {

@@ -127,8 +127,8 @@ function registerIpc(): void {
                     defaultId: 0,
                     cancelId: 0,
                     title: "Enable Full Access?",
-                    message: "Hermes will be able to change files in the selected project without asking.",
-                    detail: "Every shell command still requires explicit approval. Full Access resets when Helios restarts.",
+                    message: "Hermes can execute ordinary local work without repeated prompts.",
+                    detail: "Only sensitive actions—destructive changes, privilege escalation, credentials, external publishing, or off-project access—will pause for approval. Full Access resets when Helios restarts.",
                     noLink: true,
                 })
                 : { response: 0 };

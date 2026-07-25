@@ -12,6 +12,7 @@ import type {
 } from "../../desktop/contracts";
 import {
     agentActionResponseFormat,
+    criticVerdictResponseFormat,
     agentTaskEvidenceGap,
     compactAgentActionLedger,
     exactSingleFileConstraint,
@@ -104,6 +105,8 @@ function trace(
         runId: "run",
         taskId: "task",
         name,
+        modelId: "hermes-test",
+        modelName: "Hermes Test",
         status,
         summary: name,
         input,
@@ -223,6 +226,25 @@ describe("rigid agent runtime policy", () => {
     });
 
     test("accepts only one exact critic verdict on the first non-empty line", () => {
+        const criticFormat = criticVerdictResponseFormat() as {
+            json_schema: {
+                strict: boolean;
+                schema: {
+                    properties: {
+                        verdict: { enum: string[] };
+                    };
+                };
+            };
+        };
+        expect(criticFormat.json_schema.strict).toBe(true);
+        expect(criticFormat.json_schema.schema.properties.verdict.enum)
+            .toEqual(["PASS", "REVISE", "BLOCKED"]);
+        expect(parseStrictCriticVerdict(
+            "{\"verdict\":\"PASS\",\"reason\":\"Every acceptance criterion has evidence.\"}",
+        )).toBe("PASS");
+        expect(parseStrictCriticVerdict(
+            "{\"verdict\":\"PASS\",\"reason\":\"\"}",
+        )).toBeNull();
         expect(parseStrictCriticVerdict("\nVERDICT: PASS\nEvidence is sufficient.")).toBe("PASS");
         expect(parseStrictCriticVerdict("VERDICT: REVISE\nFix the failed check.")).toBe("REVISE");
         expect(parseStrictCriticVerdict("Analysis first.\nVERDICT: PASS")).toBeNull();
@@ -817,7 +839,7 @@ describe("rigid agent runtime policy", () => {
             requestId,
             modelId: "auto",
             mode: "build",
-            accessMode: "project",
+            accessMode: "ask",
             prompt: "Run an approved local verification.",
             history: [],
         });

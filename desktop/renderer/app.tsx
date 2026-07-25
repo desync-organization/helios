@@ -61,9 +61,9 @@ const accessModeLabels: Array<{
     label: string;
     description: string;
 }> = [
-    { id: "ask", label: "Ask", description: "Request approval before mutations or commands" },
-    { id: "project", label: "Project", description: "Work inside the selected project boundary" },
-    { id: "full", label: "Full access", description: "Allow broad local tools for this project" },
+    { id: "ask", label: "Ask", description: "Ask before commands and project mutations" },
+    { id: "project", label: "Project", description: "Run normal project work; ask for risky commands" },
+    { id: "full", label: "Full access", description: "Ask only for sensitive, destructive, or external actions" },
 ];
 
 const initialLogs: RuntimeLogEvent[] = [{
@@ -194,7 +194,7 @@ function App(): JSX.Element {
                         status: event.graph.status === "awaiting_approval"
                             ? "Waiting for permission"
                             : runningTask
-                                ? `${runningTask.title} · ${runningTask.status.replaceAll("_", " ")}`
+                                ? `${runningTask.modelName ?? runningTask.modelId ?? "Routing model"} · ${runningTask.title} · ${runningTask.status.replaceAll("_", " ")}`
                                 : event.graph.status === "completed"
                                     ? "Finalizing verified result"
                                     : event.graph.status.replaceAll("_", " "),
@@ -589,6 +589,41 @@ type HermesViewProps = {
     tracesByRequest: TracesByRequest;
 };
 
+function ExecutionSummary({ graph }: { graph: AgentExecutionGraph }): JSX.Element {
+    const current = graph.tasks.find((task) => (
+        ["awaiting_approval", "loading_model", "running", "verifying"].includes(task.status)
+    )) ?? [...graph.tasks].reverse().find((task) => task.status === "succeeded") ?? graph.tasks[0];
+    if (!current) return <></>;
+    const completed = graph.tasks.filter((task) => task.status === "succeeded").length;
+    return (
+        <section className={`execution-summary is-${current.status}`} aria-label="Current execution summary">
+            <div className="execution-summary-heading">
+                <span>WHAT HERMES IS DOING</span>
+                <small>{completed}/{graph.tasks.length} STEPS COMPLETE</small>
+            </div>
+            <strong>{current.title}</strong>
+            <p>{current.purpose}</p>
+            <dl>
+                <div>
+                    <dt>Model</dt>
+                    <dd>{current.modelName ?? current.modelId ?? "Selecting compatible SLM"}</dd>
+                </div>
+                <div>
+                    <dt>Role</dt>
+                    <dd>{current.expertRole.replaceAll("_", " ")}</dd>
+                </div>
+                <div>
+                    <dt>Status</dt>
+                    <dd>{current.status.replaceAll("_", " ")}</dd>
+                </div>
+            </dl>
+            <small className="execution-summary-note">
+                Operational summary only · private model reasoning is never exposed
+            </small>
+        </section>
+    );
+}
+
 function HermesView(props: HermesViewProps): JSX.Element {
     const messageListRef = useRef<HTMLDivElement>(null);
     const shouldFollowRef = useRef(true);
@@ -662,6 +697,9 @@ function HermesView(props: HermesViewProps): JSX.Element {
                         {props.messages.map((message) => {
                             const traces = props.tracesByRequest[message.requestId] ?? [];
                             const approvals = props.approvalsByRequest[message.requestId] ?? [];
+                            const graph = props.activeGraph?.requestId === message.requestId
+                                ? props.activeGraph
+                                : null;
                             return (
                                 <article className={`message message-${message.role}`} key={message.id}>
                                     <div className="message-meta">
@@ -669,6 +707,9 @@ function HermesView(props: HermesViewProps): JSX.Element {
                                         {message.status && <small>{message.status}</small>}
                                     </div>
                                     <div className="message-body">
+                                        {message.role === "assistant" && graph && (
+                                            <ExecutionSummary graph={graph} />
+                                        )}
                                         {message.role === "assistant" && (traces.length > 0 || approvals.length > 0) && (
                                             <ToolTimeline
                                                 onApprove={(approval, decision) => (
@@ -865,7 +906,7 @@ function ModelsView(props: ModelsViewProps): JSX.Element {
         <section className="models-view view-enter">
             <div className="section-heading models-heading">
                 <div>
-                    <p>PINNED GGUF / SHA-256 VERIFIED</p>
+                    <p>PINNED LOCAL WEIGHTS / SHA-256 VERIFIED</p>
                     <h1>Local models</h1>
                 </div>
                 <div className="heading-actions">
@@ -974,7 +1015,7 @@ function ServicesView({ snapshot }: { snapshot: RuntimeSnapshot | null }): JSX.E
                 <span>PLAN + POLICY</span>
                 <div className="diagram-node">HERMES</div>
                 <span>127.0.0.1</span>
-                <div className="diagram-node diagram-model">LLAMA.CPP</div>
+                <div className="diagram-node diagram-model">SGLANG</div>
             </div>
             <div className="service-list">
                 {(snapshot?.services ?? []).map((service, index) => (
@@ -996,7 +1037,7 @@ function ServicesView({ snapshot }: { snapshot: RuntimeSnapshot | null }): JSX.E
                 <strong>LOCAL INFERENCE BOUNDARY</strong>
                 <p>
                     The renderer cannot make network requests. Model traffic travels through the
-                    Electron main process to token-protected llama.cpp endpoints bound to loopback.
+                    Electron main process to token-protected SGLang endpoints bound to loopback.
                     Agent tools operate under the selected project and access policy shown above.
                 </p>
             </div>

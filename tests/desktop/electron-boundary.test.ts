@@ -68,7 +68,9 @@ describe("Electron security boundary", () => {
         expect(runtimeSource).toContain('this.assertNoActiveAgentRun("change the selected project")');
         expect(runtimeSource).toContain('this.assertNoActiveAgentRun("change the agent access policy")');
         expect(runtimeSource).toContain('accessMode: this.accessMode === "full" ? "project" : this.accessMode');
-        expect(runtimeSource).toContain('approvalRequired = toolCall.function.name === "run_command"');
+        expect(runtimeSource).toContain('request.accessMode === "project"');
+        expect(runtimeSource).toContain("Boolean(risk?.requiresApproval)");
+        expect(runtimeSource).toContain("Boolean(risk?.sensitive)");
         expect(runtimeSource).toContain("private projectTools: LocalAgentTools | null = null");
         expect(runtimeSource).toContain("agentTools.assertProjectAccess()");
         expect(runtimeSource).not.toContain("const agentTools = new LocalAgentTools(this.projectPath)");
@@ -76,22 +78,27 @@ describe("Electron security boundary", () => {
         expect(mainSource).toContain("Full Access resets when Helios restarts.");
     });
 
-    test("rechecks approved model integrity before launching llama.cpp", async () => {
+    test("rechecks approved model integrity before launching SGLang", async () => {
         const runtimeSource = await Bun.file(path.join(repositoryRoot, "desktop/local-runtime.ts")).text();
 
         expect(runtimeSource).toContain("Rechecking model integrity before launch");
-        expect(runtimeSource).toContain("await this.hashFile(this.modelFilePath(model), signal)");
-        expect(runtimeSource).toContain("digest !== manifest.sha256");
+        expect(runtimeSource).toContain("await this.modelDirectoryIntegrity(this.modelFilePath(model), signal)");
+        expect(runtimeSource).toContain("integrity.sha256 !== manifest.sha256");
         expect(runtimeSource).toContain("removeStaleRuntimeTokens");
-        expect(runtimeSource).toContain("\"--api-key-file\"");
+        expect(runtimeSource).toContain("\"sglang.launch_server\"");
+        expect(runtimeSource).toContain("\"--api-key\"");
         expect(runtimeSource).toContain("\"127.0.0.1\"");
-        expect(runtimeSource).toContain("\"--reasoning\"");
-        expect(runtimeSource).toContain("\"off\"");
-        expect(runtimeSource).toContain("\"--reasoning-budget\"");
-        expect(runtimeSource).toContain("\"--log-disable\"");
-        expect(runtimeSource).not.toContain("\"--chat-template-kwargs\"");
-        expect(runtimeSource).not.toContain("{\\\"enable_thinking\\\":false}");
-        expect(runtimeSource).toContain("response_format: agentActionResponseFormat");
+        expect(runtimeSource).toContain("\"--load-format\"");
+        expect(runtimeSource).toContain("\"auto\"");
+        expect(runtimeSource).toContain("\"--json-model-override-args\"");
+        expect(runtimeSource).toContain("{\\\"quantization_config\\\":null}");
+        expect(runtimeSource).toContain("\"--disable-cuda-graph\"");
+        expect(runtimeSource).toContain("SGLANG_USE_MLX");
+        expect(runtimeSource).toContain("SGLANG_GRPC_PORT: String(grpcPort)");
+        expect(runtimeSource).toContain("cwd: path.dirname(this.sglangPythonPath)");
+        expect(runtimeSource).toContain("enable_thinking: false");
+        expect(runtimeSource).toContain("Strict response schema:");
+        expect(runtimeSource).not.toContain("response_format:");
         expect(runtimeSource).not.toContain("tool_choice:");
         expect(runtimeSource).toContain("this.chatServer = null");
         expect(runtimeSource).toContain("this.embeddingServer = null");
@@ -101,12 +108,17 @@ describe("Electron security boundary", () => {
     test("pins model sources, sizes, and hashes instead of accepting arbitrary URLs", async () => {
         const registry = await import("../../desktop/model-registry");
 
-        expect(registry.localModelRegistry.length).toBeGreaterThanOrEqual(4);
+        expect(registry.localModelRegistry.length).toBeGreaterThanOrEqual(2);
+        expect(registry.localModelRegistry.some((model) => model.role === "planner")).toBe(true);
+        expect(registry.localModelRegistry.some((model) => model.role === "coder")).toBe(true);
         for (const model of registry.localModelRegistry) {
             expect(model.sourceUrl.startsWith("https://huggingface.co/")).toBe(true);
+            expect(model.sourceUrl).toContain(`/tree/${model.revision}`);
+            expect(model.revision).toMatch(/^[a-f0-9]{40}$/);
             expect(model.sha256).toMatch(/^[a-f0-9]{64}$/);
             expect(model.sizeBytes).toBeGreaterThan(1_000_000);
-            expect(model.fileName.endsWith(".gguf")).toBe(true);
+            expect(model.artifactFormat).toBe("mlx");
+            expect(model.fileName.endsWith("-mlx")).toBe(true);
         }
     });
 

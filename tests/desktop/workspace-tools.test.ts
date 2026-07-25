@@ -45,7 +45,7 @@ afterEach(async () => {
 });
 
 describe("local Hermes workspace tools", () => {
-    test("parses llama.cpp fenced and tagged text tool calls without executing example blocks", () => {
+    test("parses local-model fenced and tagged tool calls without executing example blocks", () => {
         const fencedCalls = extractTextToolCalls([
             "```json",
             "{\"name\":\"create_directory\",\"arguments\":{\"path\":\"project\"}}",

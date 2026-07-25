@@ -6,11 +6,11 @@ import type {
     AgentTaskStatus,
 } from "../contracts";
 
-const nodeWidth = 228;
-const nodeHeight = 58;
-const horizontalGap = 18;
-const verticalGap = 8;
-const canvasPadding = 10;
+const nodeWidth = 224;
+const nodeHeight = 136;
+const horizontalGap = 38;
+const verticalGap = 54;
+const canvasPadding = 34;
 
 type PositionedTask = {
     task: AgentTask;
@@ -24,21 +24,33 @@ export type PipelineCanvasProps = {
     onSelectTask?: (taskId: string) => void;
 };
 
+const roleLabels: Record<AgentTask["expertRole"], string> = {
+    manager: "Orchestrator",
+    research: "Research Specialist",
+    maintainer: "Project Maintainer",
+    coder: "Implementation Engineer",
+    test: "Verification Engineer",
+    security: "Security Analyst",
+    critic: "Independent Critic",
+};
+
+const roleIcons: Record<AgentTask["expertRole"], string> = {
+    manager: "⌘",
+    research: "⌕",
+    maintainer: "◇",
+    coder: "⌁",
+    test: "✓",
+    security: "◈",
+    critic: "◎",
+};
+
 function truncate(value: string, maximumLength: number): string {
     if (value.length <= maximumLength) return value;
     return `${value.slice(0, Math.max(0, maximumLength - 1)).trimEnd()}…`;
 }
 
-function statusStroke(status: AgentTaskStatus): string {
-    if (status === "failed" || status === "blocked") return "#ff6b6b";
-    if (status === "awaiting_approval" || status === "revision_requested") return "#d3c9a0";
-    if (status === "succeeded") return "#f4f4ef";
-    if (status === "running" || status === "loading_model" || status === "verifying") return "#b8b8b3";
-    return "#555552";
-}
-
 function statusLabel(status: AgentTaskStatus): string {
-    return status.replaceAll("_", " ").toUpperCase();
+    return status.replaceAll("_", " ");
 }
 
 function graphEdges(graph: AgentExecutionGraph): AgentGraphEdge[] {
@@ -56,33 +68,27 @@ function createTaskLayers(graph: AgentExecutionGraph): AgentTask[][] {
     const incoming = new Map<string, Set<string>>(
         graph.tasks.map((task) => [task.id, new Set(task.dependsOn)]),
     );
-
     for (const edge of graph.edges) {
-        if (
-            edge.kind !== "revision"
-            && tasksById.has(edge.source)
-            && tasksById.has(edge.target)
-        ) {
+        if (edge.kind !== "revision" && tasksById.has(edge.source) && tasksById.has(edge.target)) {
             incoming.get(edge.target)?.add(edge.source);
         }
     }
 
-    const cachedDepth = new Map<string, number>();
+    const depths = new Map<string, number>();
     const visiting = new Set<string>();
-
     function depth(taskId: string): number {
-        const cached = cachedDepth.get(taskId);
+        const cached = depths.get(taskId);
         if (cached !== undefined) return cached;
         if (visiting.has(taskId)) return 0;
         visiting.add(taskId);
         const dependencies = [...(incoming.get(taskId) ?? [])]
             .filter((dependencyId) => tasksById.has(dependencyId));
-        const taskDepth = dependencies.length === 0
+        const value = dependencies.length === 0
             ? 0
-            : Math.max(...dependencies.map((dependencyId) => depth(dependencyId))) + 1;
+            : Math.max(...dependencies.map(depth)) + 1;
         visiting.delete(taskId);
-        cachedDepth.set(taskId, taskDepth);
-        return taskDepth;
+        depths.set(taskId, value);
+        return value;
     }
 
     const layers: AgentTask[][] = [];
@@ -91,7 +97,6 @@ function createTaskLayers(graph: AgentExecutionGraph): AgentTask[][] {
         if (!layers[taskDepth]) layers[taskDepth] = [];
         layers[taskDepth].push(task);
     }
-
     return layers
         .filter((layer): layer is AgentTask[] => Boolean(layer))
         .map((layer) => layer.sort((left, right) => (
@@ -107,28 +112,30 @@ function positionTasks(graph: AgentExecutionGraph): {
 } {
     const layers = createTaskLayers(graph);
     const widestLayer = Math.max(1, ...layers.map((layer) => layer.length));
-    const width = canvasPadding * 2
-        + widestLayer * nodeWidth
-        + Math.max(0, widestLayer - 1) * horizontalGap;
+    const width = Math.max(
+        720,
+        canvasPadding * 2
+            + widestLayer * nodeWidth
+            + Math.max(0, widestLayer - 1) * horizontalGap,
+    );
     const height = canvasPadding * 2
         + layers.length * nodeHeight
         + Math.max(0, layers.length - 1) * verticalGap;
-    const positioned: PositionedTask[] = [];
+    const tasks: PositionedTask[] = [];
 
     layers.forEach((layer, layerIndex) => {
         const layerWidth = layer.length * nodeWidth
             + Math.max(0, layer.length - 1) * horizontalGap;
         const startX = (width - layerWidth) / 2;
         layer.forEach((task, taskIndex) => {
-            positioned.push({
+            tasks.push({
                 task,
                 x: startX + taskIndex * (nodeWidth + horizontalGap),
                 y: canvasPadding + layerIndex * (nodeHeight + verticalGap),
             });
         });
     });
-
-    return { tasks: positioned, width, height };
+    return { tasks, width, height };
 }
 
 function edgePath(source: PositionedTask, target: PositionedTask): string {
@@ -138,6 +145,23 @@ function edgePath(source: PositionedTask, target: PositionedTask): string {
     const targetY = target.y;
     const midpointY = sourceY + (targetY - sourceY) / 2;
     return `M ${sourceX} ${sourceY} C ${sourceX} ${midpointY}, ${targetX} ${midpointY}, ${targetX} ${targetY}`;
+}
+
+function edgeState(source: AgentTask, target: AgentTask): string {
+    if (["failed", "blocked"].includes(source.status) || ["failed", "blocked"].includes(target.status)) {
+        return "failed";
+    }
+    if (["running", "loading_model", "verifying", "awaiting_approval"].includes(target.status)) {
+        return "active";
+    }
+    if (source.status === "succeeded") return "complete";
+    return "idle";
+}
+
+function capabilityRows(task: AgentTask): string[] {
+    const tools = task.tools.slice(0, 2).map((tool) => tool.replaceAll("_", " "));
+    if (tools.length > 0) return tools;
+    return task.acceptanceCriteria.slice(0, 2);
 }
 
 export function PipelineCanvas({
@@ -151,10 +175,10 @@ export function PipelineCanvas({
         return (
             <section className="pipeline-panel pipeline-panel-empty" aria-labelledby="pipeline-heading">
                 <div className="pipeline-heading">
-                    <p>EXECUTION PIPELINE</p>
+                    <p>LIVE AGENT GRAPH</p>
                     <h2 id="pipeline-heading">No active plan</h2>
                 </div>
-                <p>A validated SLM pipeline will appear when Hermes plans a task.</p>
+                <p>The prompt-specific SLM graph will appear here as soon as Hermes delegates the work.</p>
             </section>
         );
     }
@@ -163,13 +187,12 @@ export function PipelineCanvas({
         positioned.task.id,
         positioned,
     ]));
-    const edges = graphEdges(graph);
 
     return (
         <section className="pipeline-panel" aria-labelledby="pipeline-heading">
             <div className="pipeline-heading">
                 <div>
-                    <p>EXECUTION PIPELINE · PLAN V{graph.revision}</p>
+                    <p>LIVE AGENT GRAPH · PLAN V{graph.revision}</p>
                     <h2 id="pipeline-heading">{graph.objective}</h2>
                 </div>
                 <span className={`pipeline-run-status is-${graph.status}`}>
@@ -178,145 +201,88 @@ export function PipelineCanvas({
             </div>
 
             <div className="pipeline-canvas-scroll">
-                <svg
-                    aria-hidden="true"
-                    className="pipeline-canvas"
-                    preserveAspectRatio="xMidYMin meet"
-                    viewBox={`0 0 ${layout.width} ${layout.height}`}
+                <div
+                    className="agent-graph-stage"
+                    style={{ width: layout.width, height: layout.height }}
                 >
-                    <defs>
-                        <marker
-                            id={`pipeline-arrow-${graph.runId}`}
-                            markerHeight="7"
-                            markerWidth="7"
-                            orient="auto"
-                            refX="6"
-                            refY="3.5"
-                            viewBox="0 0 7 7"
-                        >
-                            <path d="M 0 0 L 7 3.5 L 0 7 Z" fill="#686864" />
-                        </marker>
-                    </defs>
-
-                    <g className="pipeline-edges" aria-hidden="true">
-                        {edges.map((edge) => {
+                    <svg
+                        aria-hidden="true"
+                        className="agent-graph-edges"
+                        height={layout.height}
+                        viewBox={`0 0 ${layout.width} ${layout.height}`}
+                        width={layout.width}
+                    >
+                        {graphEdges(graph).map((edge) => {
                             const source = positionedById.get(edge.source);
                             const target = positionedById.get(edge.target);
                             if (!source || !target) return null;
+                            const state = edgeState(source.task, target.task);
                             return (
                                 <path
-                                    className={`pipeline-edge pipeline-edge-${edge.kind}`}
+                                    className={`agent-graph-edge is-${state} is-${edge.kind}`}
                                     d={edgePath(source, target)}
                                     fill="none"
                                     key={edge.id}
-                                    markerEnd={`url(#pipeline-arrow-${graph.runId})`}
-                                    stroke="#686864"
-                                    strokeDasharray={edge.kind === "revision" ? "4 4" : undefined}
-                                    strokeWidth="1.25"
-                                    vectorEffect="non-scaling-stroke"
                                 />
                             );
                         })}
-                    </g>
+                    </svg>
 
-                    <g className="pipeline-nodes">
-                        {layout.tasks.map(({ task, x, y }) => {
-                            const selected = task.id === selectedTaskId;
-                            const stroke = statusStroke(task.status);
-                            const model = task.modelName ?? task.modelId ?? "Awaiting assignment";
-                            return (
-                                <g
-                                    className={`pipeline-node pipeline-node-${task.kind} is-${task.status}${selected ? " is-selected" : ""}`}
-                                    key={task.id}
-                                    onClick={() => onSelectTask?.(task.id)}
-                                    transform={`translate(${x} ${y})`}
-                                >
-                                    <rect
-                                        fill="#090909"
-                                        height={nodeHeight}
-                                        rx="5"
-                                        stroke={stroke}
-                                        strokeWidth={selected ? 2.5 : 1.25}
-                                        vectorEffect="non-scaling-stroke"
-                                        width={nodeWidth}
-                                    />
-                                    {task.kind === "verify" && (
-                                        <rect
-                                            fill="none"
-                                            height={nodeHeight - 8}
-                                            rx="3"
-                                            stroke={stroke}
-                                            strokeWidth="0.75"
-                                            vectorEffect="non-scaling-stroke"
-                                            width={nodeWidth - 8}
-                                            x="4"
-                                            y="4"
-                                        />
-                                    )}
-                                    <circle cx="12" cy="11" fill={stroke} r="3" />
-                                    <text
-                                        className="pipeline-node-status"
-                                        fill="#868681"
-                                        fontSize="7"
-                                        letterSpacing="0.7"
-                                        x="21"
-                                        y="13.5"
-                                    >
+                    {layout.tasks.map(({ task, x, y }) => {
+                        const rows = capabilityRows(task);
+                        const selected = task.id === selectedTaskId;
+                        return (
+                            <button
+                                aria-current={selected ? "step" : undefined}
+                                className={`agent-node is-${task.status}${selected ? " is-selected" : ""}`}
+                                key={task.id}
+                                onClick={() => onSelectTask?.(task.id)}
+                                style={{ left: x, top: y, width: nodeWidth, height: nodeHeight }}
+                                type="button"
+                            >
+                                <span className="agent-node-input" aria-hidden="true" />
+                                <span className="agent-node-header">
+                                    <span className="agent-node-icon" aria-hidden="true">
+                                        {roleIcons[task.expertRole]}
+                                    </span>
+                                    <span className="agent-node-identity">
+                                        <strong>{truncate(task.title, 29)}</strong>
+                                        <small>{roleLabels[task.expertRole]}</small>
+                                    </span>
+                                </span>
+                                <span className="agent-node-capabilities">
+                                    {rows.map((row) => (
+                                        <span key={row}>
+                                            <i aria-hidden="true" />
+                                            {truncate(row, 31)}
+                                        </span>
+                                    ))}
+                                </span>
+                                <span className="agent-node-footer">
+                                    <span className="agent-node-status">
+                                        <i aria-hidden="true" />
                                         {statusLabel(task.status)}
-                                    </text>
-                                    <text
-                                        className="pipeline-node-title"
-                                        fill="#f4f4ef"
-                                        fontSize="10.5"
-                                        fontWeight="600"
-                                        x="12"
-                                        y="29"
-                                    >
-                                        {truncate(task.title, 32)}
-                                    </text>
-                                    <text
-                                        className="pipeline-node-purpose"
-                                        fill="#a0a09b"
-                                        fontSize="7.5"
-                                        x="12"
-                                        y="42"
-                                    >
-                                        {truncate(task.purpose, 44)}
-                                    </text>
-                                    <text
-                                        className="pipeline-node-model"
-                                        fill="#686864"
-                                        fontSize="7"
-                                        x="12"
-                                        y="53"
-                                    >
-                                        {truncate(model, 40)}
-                                    </text>
-                                </g>
-                            );
-                        })}
-                    </g>
-                </svg>
+                                    </span>
+                                    <span className="agent-node-model">
+                                        {truncate(task.modelName ?? task.modelId ?? "routing model", 24)}
+                                    </span>
+                                </span>
+                                <span className="agent-node-ports" aria-hidden="true">
+                                    <i />
+                                    <i />
+                                    <i />
+                                </span>
+                            </button>
+                        );
+                    })}
+                </div>
             </div>
 
-            <ol className="pipeline-task-list" aria-label="Pipeline tasks">
-                {graph.tasks.map((task) => (
-                    <li className={`pipeline-task-list-item is-${task.status}`} key={task.id}>
-                        <button
-                            aria-current={task.id === selectedTaskId ? "true" : undefined}
-                            onClick={() => onSelectTask?.(task.id)}
-                            type="button"
-                        >
-                            <span className="pipeline-task-list-title">{task.title}</span>
-                            <span className="pipeline-task-list-purpose">{task.purpose}</span>
-                            <span className="pipeline-task-list-model">
-                                {task.modelName ?? task.modelId ?? "Unassigned model"}
-                            </span>
-                            <span className="pipeline-task-list-status">{statusLabel(task.status)}</span>
-                        </button>
-                    </li>
-                ))}
-            </ol>
+            <div className="pipeline-legend" aria-label="Graph legend">
+                <span><i className="is-active" /> Running route</span>
+                <span><i className="is-complete" /> Evidence complete</span>
+                <span>{graph.tasks.length} SLM assignments</span>
+            </div>
         </section>
     );
 }
