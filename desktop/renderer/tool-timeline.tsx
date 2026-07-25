@@ -1,4 +1,4 @@
-import { useId, useState, type JSX } from "react";
+import { useEffect, useId, useRef, useState, type JSX, type Ref } from "react";
 import type {
     AgentApprovalDecision,
     AgentApprovalRequest,
@@ -94,12 +94,14 @@ function ToolTraceRow({ trace }: { trace: AgentToolTrace }): JSX.Element {
 
 type ApprovalCardProps = {
     approval: AgentApprovalRequest;
+    attentionRef?: Ref<HTMLElement>;
     resolving: boolean;
     onResolve: (approval: AgentApprovalRequest, decision: AgentApprovalDecision) => Promise<void>;
 };
 
 function ApprovalCard({
     approval,
+    attentionRef,
     resolving,
     onResolve,
 }: ApprovalCardProps): JSX.Element {
@@ -108,6 +110,8 @@ function ApprovalCard({
         <article
             aria-labelledby={headingId}
             className={`approval-request is-${approval.risk}`}
+            ref={attentionRef}
+            tabIndex={-1}
         >
             <header className="approval-request-heading">
                 <div>
@@ -150,6 +154,7 @@ function ApprovalCard({
                     Deny
                 </button>
                 <button
+                    className="approval-primary"
                     disabled={resolving}
                     onClick={() => void onResolve(approval, "allow_once")}
                     type="button"
@@ -176,6 +181,23 @@ export function ToolTimeline({
 }: ToolTimelineProps): JSX.Element | null {
     const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
     const headingId = useId();
+    const newestApprovalId = pendingApprovals.at(-1)?.id ?? null;
+    const newestApprovalRef = useRef<HTMLElement>(null);
+
+    useEffect(() => {
+        if (!newestApprovalId) return;
+        const frame = requestAnimationFrame(() => {
+            const approval = newestApprovalRef.current;
+            if (!approval) return;
+            const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            approval.scrollIntoView({
+                behavior: reducedMotion ? "auto" : "smooth",
+                block: "center",
+            });
+            approval.focus({ preventScroll: true });
+        });
+        return () => cancelAnimationFrame(frame);
+    }, [newestApprovalId]);
 
     if (traces.length === 0 && pendingApprovals.length === 0) return null;
 
@@ -207,26 +229,29 @@ export function ToolTimeline({
                 <span>{traces.length} TOOL {traces.length === 1 ? "CALL" : "CALLS"}</span>
             </header>
 
+            {traces.length > 0 && (
+                <ol className="tool-trace-list" aria-label="Tool execution timeline">
+                    {traces.map((trace) => <ToolTraceRow key={trace.id} trace={trace} />)}
+                </ol>
+            )}
+
             {pendingApprovals.length > 0 && (
                 <section
+                    aria-atomic="true"
                     aria-label="Pending permission requests"
+                    aria-live="assertive"
                     className="approval-request-list"
                 >
                     {pendingApprovals.map((approval) => (
                         <ApprovalCard
                             approval={approval}
+                            attentionRef={approval.id === newestApprovalId ? newestApprovalRef : undefined}
                             key={approval.id}
                             onResolve={resolve}
                             resolving={resolvingIds.has(approval.id)}
                         />
                     ))}
                 </section>
-            )}
-
-            {traces.length > 0 && (
-                <ol className="tool-trace-list" aria-label="Tool execution timeline">
-                    {traces.map((trace) => <ToolTraceRow key={trace.id} trace={trace} />)}
-                </ol>
             )}
         </section>
     );

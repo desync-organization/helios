@@ -821,7 +821,11 @@ function fallbackTasks(mode: HermesMode): PlannerTask[] {
             "git_diff",
             "run_command",
         ],
-        acceptanceCriteria: ["Changed files are scoped to the objective and remain reviewable."],
+        acceptanceCriteria: [
+            "Changed files are scoped to the objective and remain reviewable.",
+            "The implementation visibly satisfies the run objective.",
+            "Application work is integrated into the existing project entry structure.",
+        ],
         budget: {
             maxInputTokens: 8_192,
             maxOutputTokens: 2_048,
@@ -838,7 +842,10 @@ function fallbackTasks(mode: HermesMode): PlannerTask[] {
         modelRole: "coder",
         dependsOn: ["implement"],
         tools: ["list_directory", "read_file", "search_files", "git_status", "git_diff", "run_command"],
-        acceptanceCriteria: ["Every invoked check records its exact result."],
+        acceptanceCriteria: [
+            "Every invoked check records its exact result.",
+            "At least one project-declared, non-interactive verification command exits successfully.",
+        ],
         budget: {
             maxInputTokens: 4_096,
             maxOutputTokens: 1_024,

@@ -13,11 +13,19 @@ import type {
 import {
     agentActionResponseFormat,
     agentTaskEvidenceGap,
+    compactAgentActionLedger,
     exactSingleFileConstraint,
+    firstTurnTools,
+    implementationToolIssue,
     LocalHeliosRuntime,
+    modelToolObservation,
+    PausableTaskDeadline,
     parseAgentFinishAction,
     parseStrictCriticVerdict,
     plannerGraphResponseFormat,
+    preferredInspectionFile,
+    projectMessagesForBudget,
+    verificationCommandIssue,
 } from "../../desktop/local-runtime";
 
 const temporaryPaths: string[] = [];
@@ -61,11 +69,36 @@ function trace(
     name: AgentToolTrace["name"],
     status: AgentToolTrace["status"],
     input = "{}",
+    result?: Record<string, unknown>,
 ): AgentToolTrace {
     const inputDigest = createHash("sha256")
         .update(`${name}\0${input}`)
         .digest("hex");
-    const output = JSON.stringify({ ok: status === "succeeded" });
+    let inputPath = "fixture.txt";
+    try {
+        const parsedInput = JSON.parse(input) as { path?: unknown };
+        if (typeof parsedInput.path === "string") inputPath = parsedInput.path;
+    } catch {
+        // Keep the deterministic fixture path.
+    }
+    const defaultResult = name === "write_file"
+        ? {
+            ok: status === "succeeded",
+            path: inputPath,
+            created: true,
+            beforeSha256: null,
+            afterSha256: "after",
+        }
+        : name === "apply_patch"
+            ? {
+                ok: status === "succeeded",
+                path: inputPath,
+                created: false,
+                beforeSha256: "before",
+                afterSha256: "after",
+            }
+            : { ok: status === "succeeded" };
+    const output = JSON.stringify(result ?? defaultResult);
     return {
         id: `trace_${name}_${status}`,
         runId: "run",
@@ -83,6 +116,64 @@ function trace(
 }
 
 describe("rigid agent runtime policy", () => {
+    test("forces a bounded mutation tool while implementation evidence is incomplete", () => {
+        const implementTask = task("implement", [
+            "list_directory",
+            "read_file",
+            "create_directory",
+            "write_file",
+            "apply_patch",
+        ]);
+
+        expect(firstTurnTools(
+            implementTask,
+            "Put a 3D E in this site.",
+            true,
+            "Implement task must integrate visible work into an existing application file.",
+        )).toEqual([
+            "list_directory",
+            "read_file",
+            "create_directory",
+            "write_file",
+            "apply_patch",
+        ]);
+    });
+
+    test("does not charge approval waits against the execution deadline", () => {
+        const deadline = new PausableTaskDeadline(300, () => undefined);
+
+        expect(deadline.resume(0)).toBe(300);
+        expect(deadline.pause(100)).toBe(200);
+        expect(deadline.pause(900)).toBe(200);
+        expect(deadline.resume(10_000)).toBe(200);
+        expect(deadline.pause(10_150)).toBe(50);
+        expect(deadline.resume(20_000)).toBe(50);
+        expect(deadline.remaining(20_025)).toBe(25);
+        expect(deadline.pause(20_050)).toBe(0);
+    });
+
+    test("pauses and resumes the real execution timer while preserving genuine expiry", async () => {
+        let pausedExpired = false;
+        const pausedDeadline = new PausableTaskDeadline(30, () => {
+            pausedExpired = true;
+        });
+        pausedDeadline.resume();
+        pausedDeadline.pause();
+        await Bun.sleep(45);
+        expect(pausedExpired).toBe(false);
+        pausedDeadline.resume();
+        await Bun.sleep(45);
+        expect(pausedExpired).toBe(true);
+
+        let activeExpired = false;
+        const activeDeadline = new PausableTaskDeadline(20, () => {
+            activeExpired = true;
+        });
+        activeDeadline.resume();
+        await Bun.sleep(35);
+        expect(activeExpired).toBe(true);
+    });
+
     test("constrains specialist actions to granted JSON-schema branches", () => {
         const format = agentActionResponseFormat(["write_file"], true) as {
             type: string;
@@ -155,6 +246,24 @@ describe("rigid agent runtime policy", () => {
             [trace("write_file", "succeeded")],
         )).toBeNull();
         expect(agentTaskEvidenceGap(
+            task("implement", ["create_directory"]),
+            [trace(
+                "create_directory",
+                "succeeded",
+                "{\"path\":\"src/existing\"}",
+                { ok: true, path: "src/existing", created: false },
+            )],
+        )).toContain("successful project mutation");
+        expect(agentTaskEvidenceGap(
+            task("implement", ["create_directory"]),
+            [trace(
+                "create_directory",
+                "succeeded",
+                "{\"path\":\"src/new\"}",
+                { ok: true, path: "src/new", created: true },
+            )],
+        )).toBeNull();
+        expect(agentTaskEvidenceGap(
             task("verify", ["git_diff", "run_command"]),
             [trace("git_diff", "succeeded")],
         )).toContain("verification command");
@@ -162,6 +271,389 @@ describe("rigid agent runtime policy", () => {
             task("verify", ["git_diff", "run_command"]),
             [trace("run_command", "succeeded", "{\"command\":\"bun test\"}")],
         )).toBeNull();
+        expect(agentTaskEvidenceGap(
+            task("inspect", ["list_directory", "read_file"]),
+            [trace("list_directory", "succeeded")],
+        )).toContain("read at least one real project file");
+        expect(agentTaskEvidenceGap(
+            task("inspect", ["list_directory", "read_file"]),
+            [trace("read_file", "succeeded", "{\"path\":\"package.json\"}")],
+        )).toBeNull();
+        expect(agentTaskEvidenceGap(
+            task("implement", ["write_file", "apply_patch"]),
+            [trace("write_file", "succeeded", "{\"path\":\"src/New.astro\"}")],
+            "Put a 3D E in this website.",
+        )).toContain("integrate visible work");
+        const integrated = trace(
+            "apply_patch",
+            "succeeded",
+            JSON.stringify({
+                path: "src/pages/index.astro",
+                oldText: "<main />",
+                newText: [
+                    "<main class=\"scene\">",
+                    "  <div class=\"letter\">E</div>",
+                    "</main>",
+                    "<style>.scene{perspective:800px}.letter{transform-style:preserve-3d;transform:rotateY(20deg) translateZ(20px)}</style>",
+                ].join("\n"),
+            }),
+        );
+        expect(agentTaskEvidenceGap(
+            task("implement", ["write_file", "apply_patch"]),
+            [integrated],
+            "Put a 3D E in this website.",
+        )).toBeNull();
+
+        const validComponentContent = [
+            "<div class=\"scene\"><div class=\"letter\">E</div></div>",
+            "<style>",
+            ".scene { perspective: 800px; }",
+            ".letter { transform-style: preserve-3d; transform: rotateY(20deg) translateZ(20px); }",
+            "</style>",
+        ].join("\n");
+        const created = trace(
+            "write_file",
+            "succeeded",
+            JSON.stringify({
+                path: "src/components/New.astro",
+                content: validComponentContent,
+            }),
+            {
+                ok: true,
+                path: "src/components/New.astro",
+                created: true,
+                beforeSha256: null,
+                afterSha256: "new",
+            },
+        );
+        const overwritten = trace(
+            "write_file",
+            "succeeded",
+            JSON.stringify({
+                path: "src/components/New.astro",
+                content: `${validComponentContent}\n<!-- revised -->`,
+            }),
+            {
+                ok: true,
+                path: "src/components/New.astro",
+                created: false,
+                beforeSha256: "new",
+                afterSha256: "revised",
+            },
+        );
+        const patchedNewFile = trace(
+            "apply_patch",
+            "succeeded",
+            JSON.stringify({
+                path: "src/components/New.astro",
+                oldText: "rotateY(20deg)",
+                newText: "rotateY(24deg)",
+            }),
+            {
+                ok: true,
+                path: "src/components/New.astro",
+                created: false,
+                beforeSha256: "revised",
+                afterSha256: "patched",
+            },
+        );
+        const unchangedEntry = trace(
+            "write_file",
+            "succeeded",
+            JSON.stringify({
+                path: "src/pages/index.astro",
+                content: "---\nimport New from '../components/New.astro';\n---\n<New />",
+            }),
+            {
+                ok: true,
+                path: "src/pages/index.astro",
+                created: false,
+                beforeSha256: "same",
+                afterSha256: "same",
+            },
+        );
+        expect(agentTaskEvidenceGap(
+            task("implement", ["write_file", "apply_patch"]),
+            [created, overwritten, patchedNewFile, unchangedEntry],
+            "Put a 3D E in this website.",
+        )).toContain("integrate visible work");
+        const changedEntry = trace(
+            "apply_patch",
+            "succeeded",
+            JSON.stringify({
+                path: "src/pages/index.astro",
+                oldText: "<main />",
+                newText: "---\nimport New from '../components/New.astro';\n---\n<New />",
+            }),
+            {
+                ok: true,
+                path: "src/pages/index.astro",
+                created: false,
+                beforeSha256: "same",
+                afterSha256: "changed",
+            },
+        );
+        expect(agentTaskEvidenceGap(
+            task("implement", ["write_file", "apply_patch"]),
+            [created, overwritten, patchedNewFile, unchangedEntry, changedEntry],
+            "Put a 3D E in this website.",
+        )).toBeNull();
+        const packageOnlyPatch = trace(
+            "apply_patch",
+            "succeeded",
+            JSON.stringify({
+                path: "package.json",
+                oldText: "\"private\": true",
+                newText: "\"private\": true, \"description\": \"3D E\"",
+            }),
+        );
+        expect(agentTaskEvidenceGap(
+            task("implement", ["write_file", "apply_patch"]),
+            [created, packageOnlyPatch],
+            "Put a 3D E in this website.",
+        )).toContain("integrate visible work");
+    });
+
+    test("rejects GUI and interactive verifier commands before execution", () => {
+        const command = (value: string): AgentToolCall => ({
+            id: "call_verify",
+            type: "function",
+            function: {
+                name: "run_command",
+                arguments: JSON.stringify({ command: value }),
+            },
+        });
+
+        expect(verificationCommandIssue(command("open"))).toContain("GUI");
+        expect(verificationCommandIssue(command("open public/index.html"))).toContain("GUI");
+        expect(verificationCommandIssue(command("vim src/index.ts"))).toContain("non-interactive");
+        expect(verificationCommandIssue(command("bun run build"))).toBeNull();
+        expect(verificationCommandIssue(command("test -f src/pages/index.astro"))).toBeNull();
+    });
+
+    test("rejects placeholder and self-recursive visual writes before approval", () => {
+        const write = (filePath: string, content: string): AgentToolCall => ({
+            id: "call_write",
+            type: "function",
+            function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: filePath, content }),
+            },
+        });
+
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            write("src/components/E/E.astro", "---\n---\n\n<E />\n"),
+        )).toContain("self-recursive");
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            write("src/components/E/E.astro", "<div>E</div>"),
+        )).toContain("substantive");
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            write(
+                "src/components/E/E.astro",
+                "<div class=\"letter\">E</div><style>.letter { color: white; padding: 5rem; }</style>",
+            ),
+        )).toContain("perspective");
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            write(
+                "src/components/E/E.astro",
+                [
+                    "<div class=\"scene\"><div class=\"letter\">E</div></div>",
+                    "<style>",
+                    ".scene { perspective: 800px; }",
+                    ".letter { transform-style: preserve-3d; transform: rotateY(20deg) translateZ(20px); }",
+                    "</style>",
+                ].join("\n"),
+            ),
+        )).toBeNull();
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            write(
+                "src/components/ThreeDE.astro",
+                [
+                    "<canvas id=\"3d-e\"></canvas>",
+                    "<script>",
+                    "import * as THREE from \"three\";",
+                    "const eGroup = new THREE.Group();",
+                    "eGroup.add(new THREE.Mesh(new THREE.BoxGeometry(1, 4, 1)));",
+                    "eGroup.add(new THREE.Mesh(new THREE.BoxGeometry(3, 1, 1)));",
+                    "eGroup.add(new THREE.Mesh(new THREE.BoxGeometry(2, 1, 1)));",
+                    "eGroup.add(new THREE.Mesh(new THREE.BoxGeometry(3, 1, 1)));",
+                    "</script>",
+                ].join("\n"),
+            ),
+            { declaredPackages: new Set(["three"]) },
+        )).toBeNull();
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            write(
+                "src/components/E/E.astro",
+                [
+                    "<div class=\"scene\" aria-label=\"3D letter E\"><i></i><b></b><b></b><b></b></div>",
+                    "<style>",
+                    ".scene { perspective: 800px; transform-style: preserve-3d; }",
+                    ".scene > * { transform: rotateY(20deg) translateZ(20px); }",
+                    "</style>",
+                ].join("\n"),
+            ),
+        )).toBeNull();
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            write(
+                "src/components/3d/3DE.astro",
+                [
+                    "<div id=\"3d-e-container\" style=\"perspective: 1000px\">",
+                    "  <canvas id=\"3d-e-canvas\"></canvas>",
+                    "</div>",
+                    "<script>",
+                    "  // 3D E implementation goes here",
+                    "  const ctx = document.querySelector('canvas')!.getContext('2d')!;",
+                    "  // Draw 3D E here",
+                    "  ctx.fillText('E', 100, 100);",
+                    "</script>",
+                ].join("\n"),
+            ),
+        )).toContain("placeholder");
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            write(
+                "src/components/Flat.astro",
+                [
+                    "<canvas id=\"flat\"></canvas>",
+                    "<script>",
+                    "  // WebGLRenderingContext support may be added later.",
+                    "  const ctx = document.querySelector('canvas')!.getContext('2d')!;",
+                    "  ctx.fillText('E', 10, 10);",
+                    "</script>",
+                ].join("\n"),
+            ),
+        )).toContain("depth transforms");
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            write(
+                "src/components/Cube.astro",
+                [
+                    "<astro:component>",
+                    "  <canvas id=\"scene\"></canvas>",
+                    "  <script>import * as THREE from 'three'; new THREE.Scene();</script>",
+                    "</astro:component>",
+                ].join("\n"),
+            ),
+            { declaredPackages: new Set(["astro"]) },
+        )).toContain("directly renderable");
+
+        const patch: AgentToolCall = {
+            id: "call_patch",
+            type: "function",
+            function: {
+                name: "apply_patch",
+                arguments: JSON.stringify({
+                    path: "src/pages/index.astro",
+                    oldText: "<main />",
+                    newText: "<canvas>E</canvas><!-- WebGLRenderingContext -->",
+                }),
+            },
+        };
+        expect(implementationToolIssue(
+            "Put a 3D E in this site.",
+            patch,
+        )).toContain("substantive");
+    });
+
+    test("bounds model observations and compacts complete turns with exact token counts", async () => {
+        const originalContent = `HEAD_MARKER\n${"x".repeat(15_218)}\nTAIL_MARKER`;
+        const exactResult = JSON.stringify({
+            ok: true,
+            action: "read_file",
+            path: "src/components/WaterScene.astro",
+            bytes: originalContent.length,
+            sha256: "abc123",
+            content: originalContent,
+        });
+        const observation = modelToolObservation("read_file", exactResult);
+        expect(observation.length).toBeLessThan(5_000);
+        expect(observation).toContain("HEAD_MARKER");
+        expect(observation).toContain("TAIL_MARKER");
+        expect(observation).toContain("middle omitted");
+        expect(observation).toContain("\"modelObservationTruncated\":true");
+        expect(exactResult).toContain("x".repeat(10_000));
+
+        const writeCall: AgentToolCall = {
+            id: "call_write",
+            type: "function",
+            function: {
+                name: "write_file",
+                arguments: JSON.stringify({
+                    path: "src/components/Letter.astro",
+                    content: "UNIQUE_WRITE_BODY_MARKER",
+                }),
+            },
+        };
+        const writeTrace = trace(
+            "write_file",
+            "succeeded",
+            writeCall.function.arguments,
+        );
+        const ledger = compactAgentActionLedger([writeCall], [writeTrace]);
+        expect(ledger).toContain("src/components/Letter.astro");
+        expect(ledger).toContain(writeTrace.inputDigest);
+        expect(ledger).not.toContain("UNIQUE_WRITE_BODY_MARKER");
+
+        const messages = [
+            { role: "system" as const, content: "policy" },
+            { role: "user" as const, content: "objective" },
+            { role: "assistant" as const, content: "old-action" },
+            { role: "user" as const, content: "o".repeat(10_000) },
+            { role: "assistant" as const, content: "latest-action" },
+            { role: "user" as const, content: `EVIDENCE BLOCKER\n${observation}` },
+        ];
+        const projected = await projectMessagesForBudget(
+            messages,
+            4_096,
+            async (candidate) => Math.ceil(
+                candidate.reduce(
+                    (sum, message) => sum + String(message.content ?? "").length,
+                    0,
+                ) / 2,
+            ),
+        );
+        expect(projected.promptTokens).toBeLessThanOrEqual(4_096);
+        expect(projected.messages.map((message) => message.content)).not.toContain("old-action");
+        expect(projected.messages.map((message) => message.content)).toContain("latest-action");
+        expect(projected.messages.at(-1)?.content).toContain("EVIDENCE BLOCKER");
+        expect(projected.messages.slice(2)).toHaveLength(2);
+
+        await expect(projectMessagesForBudget(
+            [
+                { role: "system" as const, content: "s".repeat(5_000) },
+                { role: "user" as const, content: "u".repeat(5_000) },
+                { role: "assistant" as const, content: "latest-action" },
+                { role: "user" as const, content: "latest-result" },
+            ],
+            4_096,
+            async (candidate) => candidate.reduce(
+                (sum, message) => sum + String(message.content ?? "").length,
+                0,
+            ),
+        )).rejects.toThrow("validated input-context budget");
+    });
+
+    test("selects an actual framework entry file from bounded directory evidence", () => {
+        expect(preferredInspectionFile("src/pages", [
+            { name: "about.astro", type: "file" },
+            { name: "index.astro", type: "file" },
+        ])).toBe("src/pages/index.astro");
+        expect(preferredInspectionFile("src", [
+            { name: "main.tsx", type: "file" },
+            { name: "components", type: "directory" },
+        ])).toBe("src/main.tsx");
+        expect(preferredInspectionFile(".", [
+            { name: "package.json", type: "file" },
+            { name: "assets", type: "directory" },
+        ])).toBeNull();
     });
 
     test("keeps failed commands authoritative until the exact action succeeds", () => {
@@ -297,17 +789,25 @@ describe("rigid agent runtime policy", () => {
         }
     });
 
-    test("records a denied or cancelled approval trace exactly once before rejecting", async () => {
+    test("distinguishes denial from cancellation and registers approval before emitting", async () => {
         const rootPath = await mkdtemp(path.join(tmpdir(), "helios-agent-approval-"));
         temporaryPaths.push(rootPath);
         const events: HermesStreamEvent[] = [];
+        const runtimeRef: { current: LocalHeliosRuntime | null } = { current: null };
         const runtime = new LocalHeliosRuntime({
             appDataPath: path.join(rootPath, "app-data"),
+            approvalTimeoutMs: 200,
             onModelStatus: () => undefined,
             onSnapshot: () => undefined,
-            onHermesEvent: (event) => events.push(event),
+            onHermesEvent: (event) => {
+                events.push(event);
+                if (event.requestId === "run_immediate" && event.type === "approval") {
+                    runtimeRef.current?.resolveApproval(event.approval.id, "allow_once");
+                }
+            },
             onLog: () => undefined,
         });
+        runtimeRef.current = runtime;
         await runtime.initialize();
         const executeAgentTool = Reflect.get(runtime, "executeAgentTool") as (
             request: HermesRequest,
@@ -365,6 +865,7 @@ describe("rigid agent runtime policy", () => {
             await expect(denied).rejects.toThrow("Permission denied");
             expect(deniedTraces).toHaveLength(1);
             expect(deniedTraces[0]?.status).toBe("failed");
+            expect(deniedTraces[0]?.output).toBe("Permission denied by user.");
             expect(events.filter((event) => (
                 event.requestId === "run_denied"
                 && event.type === "tool"
@@ -388,14 +889,57 @@ describe("rigid agent runtime policy", () => {
             );
             await waitForApproval("run_cancelled");
             controller.abort();
-            await expect(cancelled).rejects.toThrow("Permission denied");
+            await expect(cancelled).rejects.toThrow("Approval cancelled");
             expect(cancelledTraces).toHaveLength(1);
             expect(cancelledTraces[0]?.status).toBe("failed");
+            expect(cancelledTraces[0]?.output).toContain("cancelled");
+            expect(cancelledTraces[0]?.output).not.toContain("denied");
             expect(events.filter((event) => (
                 event.requestId === "run_cancelled"
                 && event.type === "tool"
                 && event.trace.status === "failed"
             ))).toHaveLength(1);
+
+            const immediateTraces: AgentToolTrace[] = [];
+            const immediate = await executeAgentTool.call(
+                runtime,
+                request("run_immediate"),
+                task("verify", ["run_command"]),
+                commandCall,
+                new LocalAgentTools(rootPath),
+                new AbortController().signal,
+                new Set<string>(),
+                async () => undefined,
+                async (agentTrace) => {
+                    immediateTraces.push(agentTrace);
+                },
+            );
+            expect(JSON.parse(immediate.result)).toMatchObject({
+                ok: true,
+                stdout: "ok",
+            });
+            expect(immediateTraces).toHaveLength(1);
+            expect(immediateTraces[0]?.status).toBe("succeeded");
+
+            const expiredTraces: AgentToolTrace[] = [];
+            const expired = executeAgentTool.call(
+                runtime,
+                request("run_expired"),
+                task("verify", ["run_command"]),
+                commandCall,
+                new LocalAgentTools(rootPath),
+                new AbortController().signal,
+                new Set<string>(),
+                async () => undefined,
+                async (agentTrace) => {
+                    expiredTraces.push(agentTrace);
+                },
+            );
+            await expect(expired).rejects.toThrow("expired");
+            expect(expiredTraces).toHaveLength(1);
+            expect(expiredTraces[0]?.output).toContain("expired");
+            expect(expiredTraces[0]?.output).not.toContain("denied");
+            expect((Reflect.get(runtime, "pendingApprovals") as Map<string, unknown>).size).toBe(0);
         } finally {
             await runtime.shutdown();
         }

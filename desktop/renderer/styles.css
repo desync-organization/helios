@@ -2055,9 +2055,15 @@ pre,
 .approval-request {
     margin: 10px 0 15px;
     padding: 14px;
+    scroll-margin-block: 24px;
     border: 1px solid #555550;
     border-left: 2px solid var(--ink);
     background: #111111;
+}
+
+.approval-request:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 3px;
 }
 
 .approval-request.is-high {
@@ -2138,7 +2144,7 @@ pre,
     color: var(--ink);
 }
 
-.approval-request-actions button:last-child {
+.approval-request-actions .approval-primary {
     border-color: var(--ink);
     background: var(--ink);
     color: var(--paper);

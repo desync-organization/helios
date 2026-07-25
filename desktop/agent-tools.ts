@@ -268,7 +268,11 @@ export const agentToolDefinitions = [
         type: "function",
         function: {
             name: "run_command",
-            description: "Run a shell command in the selected project after the runtime obtains required approval.",
+            description: [
+                "Run a bounded, non-interactive shell command in the selected project after required approval.",
+                "For verification, prefer the project's declared test, lint, build, or static-check command.",
+                "Never launch a GUI application or interactive terminal program.",
+            ].join(" "),
             parameters: {
                 type: "object",
                 properties: {
@@ -882,13 +886,14 @@ export class LocalAgentTools {
         const target = this.resolveRelativePath(rawPath);
         throwIfAborted(signal);
         await this.assertNoSymlinkComponents(target.absolutePath);
-        await mkdir(target.absolutePath, { recursive: true, mode: 0o700 });
+        const createdPath = await mkdir(target.absolutePath, { recursive: true, mode: 0o700 });
         await this.assertResolvedInsideProject(target.absolutePath);
         throwIfAborted(signal);
         return JSON.stringify({
             ok: true,
             action: "created_directory",
             path: target.relativePath,
+            created: createdPath !== undefined,
         });
     }
 
@@ -1027,7 +1032,16 @@ export class LocalAgentTools {
     }
 
     private async gitStatus(options: AgentToolExecutionOptions): Promise<string> {
-        await this.assertExactGitWorktree(options.signal);
+        if (!(await this.assertExactGitWorktree(options.signal))) {
+            return JSON.stringify({
+                ok: true,
+                action: "git_status",
+                isRepository: false,
+                message: "The selected project is not a Git repository.",
+                stdout: "",
+                stderr: "",
+            });
+        }
         const result = await captureProcess(
             "/usr/bin/git",
             [
@@ -1057,9 +1071,26 @@ export class LocalAgentTools {
         argumentsObject: ToolArguments,
         options: AgentToolExecutionOptions,
     ): Promise<string> {
-        await this.assertExactGitWorktree(options.signal);
         const staged = optionalBoolean(argumentsObject, "staged") ?? false;
         const rawPath = optionalString(argumentsObject, "path");
+        let relativePath: string | undefined;
+        if (rawPath !== undefined) {
+            const target = this.resolveRelativePath(rawPath, true);
+            await this.assertNoSymlinkComponents(target.absolutePath);
+            relativePath = target.relativePath;
+        }
+        if (!(await this.assertExactGitWorktree(options.signal))) {
+            return JSON.stringify({
+                ok: true,
+                action: "git_diff",
+                isRepository: false,
+                staged,
+                ...(relativePath ? { path: relativePath } : {}),
+                message: "The selected project is not a Git repository.",
+                stdout: "",
+                stderr: "",
+            });
+        }
         const args = [
             ...hardenedGitArguments(this.projectRoot),
             "diff",
@@ -1068,13 +1099,7 @@ export class LocalAgentTools {
             "--ignore-submodules=all",
             ...(staged ? ["--cached"] : []),
         ];
-        let relativePath: string | undefined;
-        if (rawPath !== undefined) {
-            const target = this.resolveRelativePath(rawPath, true);
-            await this.assertNoSymlinkComponents(target.absolutePath);
-            relativePath = target.relativePath;
-            args.push("--", relativePath);
-        }
+        if (relativePath) args.push("--", relativePath);
         const result = await captureProcess(
             "/usr/bin/git",
             args,
@@ -1095,8 +1120,52 @@ export class LocalAgentTools {
         });
     }
 
-    private async assertExactGitWorktree(signal?: AbortSignal): Promise<void> {
+    private async assertExactGitWorktree(signal?: AbortSignal): Promise<boolean> {
         this.assertProjectRootIdentity();
+        const result = await captureProcess(
+            "/usr/bin/git",
+            [
+                ...hardenedGitArguments(this.projectRoot),
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+            ],
+            this.projectRoot,
+            {
+                signal,
+                timeoutMs: 10_000,
+                environment: safeGitEnvironment(this.projectRoot),
+            },
+        );
+        if (result.timedOut || result.truncated || result.exitCode === null) {
+            throw new Error("The selected project is not a valid isolated Git worktree.");
+        }
+        if (result.exitCode !== 0) {
+            try {
+                await lstat(path.join(this.projectRoot, ".git"));
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+                throw error;
+            }
+            throw new Error("The selected project is not a valid isolated Git worktree.");
+        }
+        const lines = result.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+        if (lines.length !== 1 || path.isAbsolute(lines[0] ?? "") === false) {
+            throw new Error("Git returned an invalid worktree path.");
+        }
+        let canonicalWorktree: string;
+        try {
+            canonicalWorktree = await realpath(lines[0] ?? "");
+        } catch {
+            throw new Error("Git returned an unavailable worktree path.");
+        }
+        this.assertProjectRootIdentity();
+        if (canonicalWorktree !== this.projectRootIdentity.canonicalPath) {
+            throw new Error("Git worktree access outside the selected project is blocked.");
+        }
         const executableConfiguration = await captureProcess(
             "/usr/bin/git",
             [
@@ -1125,41 +1194,7 @@ export class LocalAgentTools {
         if (executableConfiguration.exitCode === 0) {
             throw new Error("Executable Git filters and diff drivers are blocked for agent tools.");
         }
-        const result = await captureProcess(
-            "/usr/bin/git",
-            [
-                ...hardenedGitArguments(this.projectRoot),
-                "rev-parse",
-                "--path-format=absolute",
-                "--show-toplevel",
-            ],
-            this.projectRoot,
-            {
-                signal,
-                timeoutMs: 10_000,
-                environment: safeGitEnvironment(this.projectRoot),
-            },
-        );
-        if (result.exitCode !== 0 || result.timedOut || result.truncated) {
-            throw new Error("The selected project is not a valid isolated Git worktree.");
-        }
-        const lines = result.stdout
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter(Boolean);
-        if (lines.length !== 1 || path.isAbsolute(lines[0] ?? "") === false) {
-            throw new Error("Git returned an invalid worktree path.");
-        }
-        let canonicalWorktree: string;
-        try {
-            canonicalWorktree = await realpath(lines[0] ?? "");
-        } catch {
-            throw new Error("Git returned an unavailable worktree path.");
-        }
-        this.assertProjectRootIdentity();
-        if (canonicalWorktree !== this.projectRootIdentity.canonicalPath) {
-            throw new Error("Git worktree access outside the selected project is blocked.");
-        }
+        return true;
     }
 
     private async runCommand(

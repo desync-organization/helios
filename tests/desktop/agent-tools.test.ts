@@ -91,7 +91,14 @@ describe("project-scoped agent tools", () => {
 
     test("creates directories and atomically writes files with hash evidence", async () => {
         const { rootPath, tools } = await createProject();
-        await tools.execute(toolCall("create_directory", { path: "src/features" }));
+        const createdDirectory = JSON.parse(await tools.execute(
+            toolCall("create_directory", { path: "src/features" }),
+        )) as { created: boolean };
+        const existingDirectory = JSON.parse(await tools.execute(
+            toolCall("create_directory", { path: "src/features" }),
+        )) as { created: boolean };
+        expect(createdDirectory.created).toBe(true);
+        expect(existingDirectory.created).toBe(false);
 
         const created = JSON.parse(await tools.execute(toolCall("write_file", {
             path: "src/features/agent.ts",
@@ -240,6 +247,35 @@ describe("project-scoped agent tools", () => {
         expect(diff.ok).toBe(true);
         expect(diff.stdout).toContain("-before");
         expect(diff.stdout).toContain("+after");
+    });
+
+    test("treats a project without Git metadata as a supported workspace", async () => {
+        const { tools } = await createProject();
+
+        const status = JSON.parse(await tools.execute(toolCall("git_status"))) as {
+            ok: boolean;
+            isRepository: boolean;
+            stdout: string;
+        };
+        const diff = JSON.parse(await tools.execute(toolCall("git_diff"))) as {
+            ok: boolean;
+            isRepository: boolean;
+            stdout: string;
+        };
+
+        expect(status).toMatchObject({
+            ok: true,
+            isRepository: false,
+            stdout: "",
+        });
+        expect(diff).toMatchObject({
+            ok: true,
+            isRepository: false,
+            stdout: "",
+        });
+        await expect(tools.execute(toolCall("git_diff", {
+            path: "../../outside",
+        }))).rejects.toThrow("traversal");
     });
 
     test("disables repository-configured programs for read-only Git tools", async () => {
