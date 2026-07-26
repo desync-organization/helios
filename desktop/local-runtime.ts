@@ -584,8 +584,11 @@ function dependencyClosure(tasks: readonly AgentTask[], taskId: string): Set<str
 export function parseStrictCriticVerdict(
     output: string,
 ): "PASS" | "REVISE" | "BLOCKED" | null {
+    const trimmedOutput = output.trim();
+    const fencedJson = /^```json\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmedOutput);
+    const jsonCandidate = fencedJson?.[1]?.trim() ?? trimmedOutput;
     try {
-        const parsed = JSON.parse(output) as unknown;
+        const parsed = JSON.parse(jsonCandidate) as unknown;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
             const record = parsed as Record<string, unknown>;
             const keys = Object.keys(record).sort().join(",");
@@ -2030,11 +2033,6 @@ export class LocalHeliosRuntime {
     }> {
         await this.refreshInstalledStates();
         const models = await this.models();
-        const planner = models.find((model) => (
-            model.role === "planner"
-            && ["installed", "loading", "running"].includes(model.state)
-        ));
-        if (!planner) throw new Error("Install Hermes Triage before running a rigid agent pipeline.");
         const context = {
             runId: request.requestId,
             requestId: request.requestId,
@@ -2043,6 +2041,11 @@ export class LocalHeliosRuntime {
             models,
         };
         const fallback = createDeterministicFallbackGraph(context);
+        const managerTask = fallback.tasks.find((task) => task.kind === "orchestrator");
+        const planner = managerTask ? routeModelForTask(managerTask, models) : null;
+        if (!planner) {
+            throw new Error("Install a compatible local planning model before running a rigid agent pipeline.");
+        }
         const example = plannerDocumentFromGraph(fallback);
         const conversationContext = request.history
             .slice(-8)

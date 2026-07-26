@@ -243,7 +243,13 @@ describe("rigid agent runtime policy", () => {
             "{\"verdict\":\"PASS\",\"reason\":\"Every acceptance criterion has evidence.\"}",
         )).toBe("PASS");
         expect(parseStrictCriticVerdict(
+            "```json\n{\"verdict\":\"PASS\",\"reason\":\"Every acceptance criterion has evidence.\"}\n```",
+        )).toBe("PASS");
+        expect(parseStrictCriticVerdict(
             "{\"verdict\":\"PASS\",\"reason\":\"\"}",
+        )).toBeNull();
+        expect(parseStrictCriticVerdict(
+            "Preface\n```json\n{\"verdict\":\"PASS\",\"reason\":\"Every acceptance criterion has evidence.\"}\n```",
         )).toBeNull();
         expect(parseStrictCriticVerdict("\nVERDICT: PASS\nEvidence is sufficient.")).toBe("PASS");
         expect(parseStrictCriticVerdict("VERDICT: REVISE\nFix the failed check.")).toBe("REVISE");

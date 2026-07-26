@@ -98,6 +98,7 @@ describe("Electron security boundary", () => {
         expect(runtimeSource).toContain("cwd: path.dirname(this.sglangPythonPath)");
         expect(runtimeSource).toContain("enable_thinking: false");
         expect(runtimeSource).toContain("Strict response schema:");
+        expect(runtimeSource).toContain("routeModelForTask(managerTask, models)");
         expect(runtimeSource).not.toContain("response_format:");
         expect(runtimeSource).not.toContain("tool_choice:");
         expect(runtimeSource).toContain("this.chatServer = null");
