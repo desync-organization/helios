@@ -5,6 +5,7 @@ import type {
 } from "../../desktop/contracts";
 import {
     createDeterministicFallbackGraph,
+    objectiveTaskTitle,
     orchestrationLimits,
     parsePlannerGraph,
     PlanValidationError,
@@ -414,6 +415,10 @@ describe("pure local orchestration", () => {
             kind: "review",
             expertRole: "critic",
         });
+        expect(first.tasks[0]?.title).toBe("Implement and verify a bounded local change");
+        expect(first.tasks.map((task) => task.title)).not.toContain("Plan and delegate");
+        expect(first.tasks.map((task) => task.title)).not.toContain("Implement scoped change");
+        expect(first.tasks.map((task) => task.title)).not.toContain("Independent review");
 
         const security = createDeterministicFallbackGraph({
             ...context,
@@ -427,5 +432,12 @@ describe("pure local orchestration", () => {
             kind: "inspect",
         });
         expect(security.tasks.some((task) => task.kind === "implement")).toBe(false);
+    });
+
+    test("derives bounded task titles from the actual objective", () => {
+        expect(objectiveTaskTitle("Please fix the SGLang routing bug."))
+            .toBe("Fix the SGLang routing bug");
+        expect(objectiveTaskTitle("hello")).toBe("Hello");
+        expect(objectiveTaskTitle("x".repeat(200)).length).toBeLessThanOrEqual(72);
     });
 });

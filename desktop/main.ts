@@ -75,6 +75,14 @@ function registerIpc(): void {
         assertTrustedIpc(event);
         return requireRuntime().snapshot();
     });
+    ipcMain.handle(desktopIpc.getConversation, async (event) => {
+        assertTrustedIpc(event);
+        return requireRuntime().getConversation();
+    });
+    ipcMain.handle(desktopIpc.clearConversation, async (event) => {
+        assertTrustedIpc(event);
+        return requireRuntime().clearConversation();
+    });
     ipcMain.handle(desktopIpc.downloadModel, async (event, modelId: unknown) => {
         assertTrustedIpc(event);
         return requireRuntime().downloadModel(String(modelId));

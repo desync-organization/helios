@@ -746,8 +746,38 @@ export function parsePlannerGraph(
     };
 }
 
+export function objectiveTaskTitle(objective: string): string {
+    const normalized = objective
+        .replace(/\s+/g, " ")
+        .trim()
+        .replace(
+            /^(?:please\s+|could you\s+|can you\s+|would you\s+|i (?:need|want) you to\s+|do one thing[,:]?\s*)+/i,
+            "",
+        )
+        .replace(/[.!?]+$/, "")
+        .trim();
+    const fallback = "Complete the requested project work";
+    const candidate = normalized || fallback;
+    if (candidate.length <= 72) {
+        return candidate.charAt(0).toUpperCase() + candidate.slice(1);
+    }
+    const bounded = candidate.slice(0, 69);
+    const lastSpace = bounded.lastIndexOf(" ");
+    const title = `${bounded.slice(0, lastSpace >= 42 ? lastSpace : 69).trimEnd()}…`;
+    return title.charAt(0).toUpperCase() + title.slice(1);
+}
+
+function stagedTaskTitle(stage: string, objectiveTitle: string): string {
+    const available = MAX_TITLE_CHARS - stage.length - 2;
+    const subject = objectiveTitle.length <= available
+        ? objectiveTitle
+        : `${objectiveTitle.slice(0, Math.max(1, available - 1)).trimEnd()}…`;
+    return `${stage}: ${subject}`;
+}
+
 function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
     const normalizedObjective = objective.toLowerCase();
+    const taskTitle = objectiveTaskTitle(objective);
     const interfaceWork = /\b(ui|ux|frontend|interface|canvas|graph|electron|desktop|react|css)\b/.test(
         normalizedObjective,
     );
@@ -759,8 +789,8 @@ function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
     );
     const manager: PlannerTask = {
         id: "manager",
-        title: "Plan and delegate",
-        purpose: "Normalize the objective and delegate only bounded specialist work.",
+        title: taskTitle,
+        purpose: `Route the exact objective "${taskTitle}" into the smallest policy-valid execution graph.`,
         kind: "orchestrator",
         expertRole: "manager",
         modelRole: "planner",
@@ -776,7 +806,7 @@ function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
     };
     const inspect: PlannerTask = {
         id: "inspect",
-        title: mode === "security_audit" ? "Inspect security boundary" : "Map project constraints",
+        title: stagedTaskTitle(mode === "security_audit" ? "Audit" : "Inspect", taskTitle),
         purpose: mode === "security_audit"
             ? "Collect repository evidence without changing project files."
             : "Collect the minimum repository evidence required for the objective.",
@@ -795,8 +825,8 @@ function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
     };
     const critic: PlannerTask = {
         id: "critic",
-        title: "Independent review",
-        purpose: "Reject unsupported claims and verify the evidence against the objective.",
+        title: stagedTaskTitle("Review", taskTitle),
+        purpose: `Reject unsupported claims and verify the evidence for "${taskTitle}".`,
         kind: "review",
         expertRole: "critic",
         modelRole: "planner",
@@ -814,7 +844,7 @@ function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
     if (mode !== "security_audit" && mode !== "chat" && interfaceWork) {
         parallelInspections.push({
             id: "inspect_interface",
-            title: "Map interface surface",
+            title: stagedTaskTitle("Trace interface", taskTitle),
             purpose: "Trace the exact interface components, state, and visual constraints affected by this prompt.",
             kind: "inspect",
             expertRole: "research",
@@ -833,7 +863,7 @@ function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
     if (mode !== "security_audit" && mode !== "chat" && runtimeWork) {
         parallelInspections.push({
             id: "inspect_runtime",
-            title: "Trace runtime boundary",
+            title: stagedTaskTitle("Trace runtime", taskTitle),
             purpose: "Identify the local service, model-routing, and process boundaries needed by this prompt.",
             kind: "inspect",
             expertRole: "maintainer",
@@ -852,7 +882,7 @@ function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
     if (mode !== "security_audit" && mode !== "chat" && securityWork) {
         parallelInspections.push({
             id: "inspect_policy",
-            title: "Classify sensitive actions",
+            title: stagedTaskTitle("Check permissions", taskTitle),
             purpose: "Separate normal autonomous work from actions that require an explicit security decision.",
             kind: "inspect",
             expertRole: "security",
@@ -874,8 +904,8 @@ function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
     }
     const implement: PlannerTask = {
         id: "implement",
-        title: "Implement scoped change",
-        purpose: "Apply the smallest project change that satisfies the objective.",
+        title: stagedTaskTitle("Implement", taskTitle),
+        purpose: `Apply the smallest project change that completes "${taskTitle}".`,
         kind: "implement",
         expertRole: "coder",
         modelRole: "coder",
@@ -905,8 +935,8 @@ function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
     };
     const verify: PlannerTask = {
         id: "verify",
-        title: "Verify result",
-        purpose: "Run bounded checks and report exact outcomes without overriding failures.",
+        title: stagedTaskTitle("Verify", taskTitle),
+        purpose: `Run bounded checks for "${taskTitle}" and report exact outcomes without overriding failures.`,
         kind: "verify",
         expertRole: "test",
         modelRole: "coder",

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { LocalAgentTools, type AgentToolCall } from "../../desktop/agent-tools";
 import type {
+    AgentExecutionGraph,
     AgentTask,
     AgentToolTrace,
     HermesRequest,
@@ -13,6 +14,9 @@ import type {
 import {
     agentActionResponseFormat,
     criticVerdictResponseFormat,
+    decideHermesExecutionStrategy,
+    directConversationPrompt,
+    extractStrictJsonDocument,
     agentTaskEvidenceGap,
     compactAgentActionLedger,
     exactSingleFileConstraint,
@@ -119,6 +123,72 @@ function trace(
 }
 
 describe("rigid agent runtime policy", () => {
+    test("routes conversation directly and reserves planning for project work", () => {
+        expect(decideHermesExecutionStrategy({
+            modelId: "auto",
+            mode: "build",
+            prompt: "hello",
+        })).toBe("direct");
+        expect(decideHermesExecutionStrategy({
+            modelId: "auto",
+            mode: "maintain",
+            prompt: "What is SGLang?",
+        })).toBe("direct");
+        expect(decideHermesExecutionStrategy({
+            modelId: "auto",
+            mode: "build",
+            prompt: "Fix the renderer state bug in desktop/renderer/app.tsx and run the tests.",
+        })).toBe("planned");
+        expect(decideHermesExecutionStrategy({
+            modelId: "auto",
+            mode: "build",
+            prompt: "fix this",
+        })).toBe("planned");
+        expect(decideHermesExecutionStrategy({
+            modelId: "auto",
+            mode: "build",
+            prompt: "continue",
+            history: [{
+                role: "user",
+                content: "Implement the Electron runtime change in this repository.",
+            }],
+        })).toBe("planned");
+        expect(decideHermesExecutionStrategy({
+            modelId: "auto",
+            mode: "security_audit",
+            prompt: "Audit the repository permission boundary.",
+        })).toBe("planned");
+        expect(decideHermesExecutionStrategy({
+            modelId: "hermes-coder-1-5b",
+            mode: "build",
+            prompt: "Fix the renderer.",
+        })).toBe("direct");
+    });
+
+    test("accepts only raw JSON or one complete fenced JSON document", () => {
+        expect(extractStrictJsonDocument("{\"schemaVersion\":1}"))
+            .toBe("{\"schemaVersion\":1}");
+        expect(extractStrictJsonDocument("```json\n{\"schemaVersion\":1}\n```"))
+            .toBe("{\"schemaVersion\":1}");
+        expect(extractStrictJsonDocument("analysis\n```json\n{}\n```"))
+            .toBe("analysis\n```json\n{}\n```");
+    });
+
+    test("flattens persisted context for SGLang backends with unreliable multi-turn templates", () => {
+        expect(directConversationPrompt("What is the code word?", [
+            { role: "user", content: "The code word is alpha." },
+            { role: "assistant", content: "I will remember it." },
+        ])).toBe([
+            "Recent conversation context (JSON Lines):",
+            "{\"role\":\"user\",\"content\":\"The code word is alpha.\"}",
+            "{\"role\":\"assistant\",\"content\":\"I will remember it.\"}",
+            "",
+            "Current user request:",
+            "What is the code word?",
+        ].join("\n"));
+        expect(directConversationPrompt("hello", [])).toBe("hello");
+    });
+
     test("forces a bounded mutation tool while implementation evidence is incomplete", () => {
         const implementTask = task("implement", [
             "list_directory",
@@ -728,6 +798,97 @@ describe("rigid agent runtime policy", () => {
             "selected project root changed after access was granted",
         );
         await runtime.shutdown();
+    });
+
+    test("persists and clears project-scoped conversation context", async () => {
+        const rootPath = await mkdtemp(path.join(tmpdir(), "helios-agent-context-"));
+        temporaryPaths.push(rootPath);
+        const projectPath = path.join(rootPath, "project");
+        await mkdir(projectPath);
+        const runtime = new LocalHeliosRuntime({
+            appDataPath: path.join(rootPath, "app-data"),
+            onModelStatus: () => undefined,
+            onSnapshot: () => undefined,
+            onHermesEvent: () => undefined,
+            onLog: () => undefined,
+        });
+        await runtime.initialize();
+        await runtime.setProjectPath(projectPath);
+        const persistConversationExchange = Reflect.get(
+            runtime,
+            "persistConversationExchange",
+        ) as (prompt: string, response: string) => Promise<void>;
+
+        await persistConversationExchange.call(runtime, "Remember alpha.", "Alpha is remembered.");
+        await expect(runtime.getConversation()).resolves.toMatchObject({
+            schemaVersion: 1,
+            projectPath: await realpath(projectPath),
+            messages: [
+                { role: "user", content: "Remember alpha." },
+                { role: "assistant", content: "Alpha is remembered." },
+            ],
+        });
+        await expect(runtime.clearConversation()).resolves.toMatchObject({
+            messages: [],
+            updatedAt: null,
+        });
+        await runtime.shutdown();
+    });
+
+    test("summarizes agent evidence without dumping raw tool ledgers", () => {
+        const runtime = new LocalHeliosRuntime({
+            appDataPath: path.join(tmpdir(), "helios-agent-summary"),
+            onModelStatus: () => undefined,
+            onSnapshot: () => undefined,
+            onHermesEvent: () => undefined,
+            onLog: () => undefined,
+        });
+        const inspectTask = task("inspect", ["read_file"]);
+        inspectTask.id = "inspect";
+        inspectTask.title = "Audit package.json";
+        inspectTask.status = "succeeded";
+        inspectTask.output = "read_file: {\"ok\":true,\"action\":\"read_file\",\"path\":\"package.json\"}";
+        const criticTask = task("review", []);
+        criticTask.id = "critic";
+        criticTask.title = "Review package.json audit";
+        criticTask.expertRole = "critic";
+        criticTask.modelRole = "planner";
+        criticTask.dependsOn = ["inspect"];
+        criticTask.status = "succeeded";
+        criticTask.output = "{\"verdict\":\"PASS\",\"reason\":\"Evidence is bounded.\"}";
+        const graph: AgentExecutionGraph = {
+            schemaVersion: 1,
+            runId: "summary_run",
+            requestId: "summary_request",
+            objective: "Audit package.json dependencies.",
+            revision: 0,
+            validated: true,
+            status: "completed",
+            sequence: 1,
+            tasks: [inspectTask, criticTask],
+            edges: [{
+                id: "edge_inspect_critic",
+                source: "inspect",
+                target: "critic",
+                kind: "depends_on",
+            }],
+        };
+        const summary = (Reflect.get(runtime, "agentRunSummary") as (
+            value: AgentExecutionGraph,
+            traces: AgentToolTrace[],
+        ) => string).call(runtime, graph, [
+            trace("read_file", "succeeded", "{\"path\":\"package.json\"}", {
+                ok: true,
+                action: "read_file",
+                path: "package.json",
+            }),
+        ]);
+
+        expect(summary).toContain("Completed: Audit package.json dependencies");
+        expect(summary).toContain("Read `package.json`");
+        expect(summary).toContain("dependency CVEs were not verified");
+        expect(summary).not.toContain("read_file: {");
+        expect(summary).not.toContain("\"verdict\":\"PASS\"");
     });
 
     test("persists exact tool payloads while bounding renderer events", async () => {

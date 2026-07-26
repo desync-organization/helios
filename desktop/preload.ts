@@ -4,6 +4,7 @@ import type {
     AgentApprovalDecision,
     DesktopBridge,
     DesktopModelStatus,
+    HermesConversation,
     HermesRequest,
     HermesStreamEvent,
     RuntimeLogEvent,
@@ -12,6 +13,8 @@ import type {
 
 const desktopIpc = {
     getRuntimeSnapshot: "helios:runtime:snapshot",
+    getConversation: "helios:conversation:get",
+    clearConversation: "helios:conversation:clear",
     downloadModel: "helios:model:download",
     importOllamaModel: "helios:model:import-ollama",
     startModel: "helios:model:start",
@@ -40,6 +43,8 @@ function subscribe<T>(channel: string, listener: (value: T) => void): () => void
 const bridge: DesktopBridge = Object.freeze({
     isDesktop: true,
     getRuntimeSnapshot: () => ipcRenderer.invoke(desktopIpc.getRuntimeSnapshot) as Promise<RuntimeSnapshot>,
+    getConversation: () => ipcRenderer.invoke(desktopIpc.getConversation) as Promise<HermesConversation>,
+    clearConversation: () => ipcRenderer.invoke(desktopIpc.clearConversation) as Promise<HermesConversation>,
     downloadModel: (modelId: string) => (
         ipcRenderer.invoke(desktopIpc.downloadModel, String(modelId)) as Promise<RuntimeSnapshot>
     ),

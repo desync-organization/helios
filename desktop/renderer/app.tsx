@@ -17,6 +17,7 @@ import type {
     AgentToolTrace,
     DesktopBridge,
     DesktopModel,
+    HermesConversation,
     HermesMessage,
     HermesMode,
     HermesStreamEvent,
@@ -41,6 +42,7 @@ type ConversationMessage = {
     requestId: string;
     role: "user" | "assistant";
     content: string;
+    modelId?: string;
     status?: string;
     usage?: HermesUsage;
 };
@@ -104,6 +106,18 @@ function projectName(projectPath: string | undefined): string {
     if (!projectPath) return "Choose project";
     const segments = projectPath.split(/[\\/]/).filter(Boolean);
     return segments.at(-1) ?? projectPath;
+}
+
+function persistedConversationMessages(conversation: HermesConversation): ConversationMessage[] {
+    return conversation.messages.map((message, index) => {
+        const requestId = `history_${Math.floor(index / 2)}`;
+        return {
+            id: `${requestId}_${message.role}_${index}`,
+            requestId,
+            role: message.role,
+            content: message.content,
+        };
+    });
 }
 
 function BrandMark(): JSX.Element {
@@ -191,6 +205,7 @@ function App(): JSX.Element {
                 message.id === event.requestId
                     ? {
                         ...message,
+                        modelId: event.modelId,
                         status: event.graph.status === "awaiting_approval"
                             ? "Waiting for permission"
                             : runningTask
@@ -239,14 +254,21 @@ function App(): JSX.Element {
         }
         if (event.type === "status") {
             setMessages((current) => current.map((message) => (
-                message.id === event.requestId ? { ...message, status: event.message } : message
+                message.id === event.requestId
+                    ? { ...message, modelId: event.modelId, status: event.message }
+                    : message
             )));
             return;
         }
         if (event.type === "token") {
             setMessages((current) => current.map((message) => (
                 message.id === event.requestId
-                    ? { ...message, content: message.content + event.token, status: "Responding locally" }
+                    ? {
+                        ...message,
+                        content: message.content + event.token,
+                        modelId: event.modelId,
+                        status: `${event.modelId} · responding directly`,
+                    }
                     : message
             )));
             return;
@@ -254,7 +276,13 @@ function App(): JSX.Element {
         if (event.type === "done") {
             setMessages((current) => current.map((message) => (
                 message.id === event.requestId
-                    ? { ...message, content: event.message, status: undefined, usage: event.usage }
+                    ? {
+                        ...message,
+                        content: event.message,
+                        modelId: event.modelId,
+                        status: undefined,
+                        usage: event.usage,
+                    }
                     : message
             )));
             setApprovalsByRequest((current) => ({ ...current, [event.requestId]: [] }));
@@ -264,7 +292,7 @@ function App(): JSX.Element {
         if (event.type === "error") {
             setMessages((current) => current.map((message) => (
                 message.id === event.requestId
-                    ? { ...message, content: event.message, status: undefined }
+                    ? { ...message, content: event.message, modelId: event.modelId, status: undefined }
                     : message
             )));
             setApprovalsByRequest((current) => ({ ...current, [event.requestId]: [] }));
@@ -293,6 +321,19 @@ function App(): JSX.Element {
         return () => cleanups.forEach((cleanup) => cleanup());
     }, [acceptSnapshot, bridge, handleHermesEvent]);
 
+    useEffect(() => {
+        if (!bridge || !snapshot?.projectPath) return;
+        const expectedProjectPath = snapshot.projectPath;
+        void bridge.getConversation()
+            .then((conversation) => {
+                if (conversation.projectPath !== expectedProjectPath) return;
+                setMessages(persistedConversationMessages(conversation));
+            })
+            .catch((error: unknown) => {
+                setOperationError(error instanceof Error ? error.message : String(error));
+            });
+    }, [bridge, snapshot?.projectPath]);
+
     const usableChatModels = useMemo(() => (
         snapshot?.models
             .filter((model) => (
@@ -300,12 +341,12 @@ function App(): JSX.Element {
                 && ["installed", "loading", "running"].includes(model.state)
             ))
             .sort((left, right) => (
-                Number(right.active) - Number(left.active)
-                || ["planner", "coder", "fast"].indexOf(left.role)
-                - ["planner", "coder", "fast"].indexOf(right.role)
+                ["coder", "planner", "fast"].indexOf(left.role)
+                - ["coder", "planner", "fast"].indexOf(right.role)
+                || Number(right.active) - Number(left.active)
             )) ?? []
     ), [snapshot]);
-    const autoModel = usableChatModels.find((model) => model.role === "planner") ?? null;
+    const autoModel = usableChatModels[0] ?? null;
     const selectedModel = selectedModelId === "auto" || mode !== "chat"
         ? autoModel
         : usableChatModels.find((model) => model.id === selectedModelId) ?? null;
@@ -340,7 +381,7 @@ function App(): JSX.Element {
         if (!selectedModel) {
             setOperationError(
                 selectedModelId === "auto"
-                    ? "Auto requires the installed Hermes Triage planner model."
+                    ? "Auto requires at least one installed local chat model."
                     : "The selected Direct Chat model is not installed.",
             );
             setView("models");
@@ -351,11 +392,14 @@ function App(): JSX.Element {
         const history: HermesMessage[] = messages
             .filter((message) => message.content.trim().length > 0)
             .slice(-20)
-            .map((message) => ({ role: message.role, content: message.content }));
+            .map((message) => ({
+                role: message.role,
+                content: message.content.slice(0, 8_192),
+            }));
         setMessages((current) => [
             ...current,
             { id: `${id}_user`, requestId: id, role: "user", content: cleanPrompt },
-            { id, requestId: id, role: "assistant", content: "", status: "Creating an execution plan" },
+            { id, requestId: id, role: "assistant", content: "", status: "Choosing the fastest valid route" },
         ]);
         setPrompt("");
         setRequestId(id);
@@ -385,6 +429,18 @@ function App(): JSX.Element {
     async function cancelInference(): Promise<void> {
         if (!bridge || !requestId) return;
         await runVoidOperation(() => bridge.cancelHermes(requestId));
+    }
+
+    async function startNewConversation(): Promise<void> {
+        if (!bridge || requestId) return;
+        setView("hermes");
+        setOperationError(null);
+        try {
+            await bridge.clearConversation();
+            clearTaskState();
+        } catch (error) {
+            setOperationError(error instanceof Error ? error.message : String(error));
+        }
     }
 
     async function resolveApproval(
@@ -469,10 +525,7 @@ function App(): JSX.Element {
                     <button
                         className="new-task-button"
                         disabled={Boolean(requestId)}
-                        onClick={() => {
-                            setView("hermes");
-                            clearTaskState();
-                        }}
+                        onClick={() => void startNewConversation()}
                         type="button"
                     >
                         <span aria-hidden="true">＋</span>
@@ -679,8 +732,8 @@ function HermesView(props: HermesViewProps): JSX.Element {
                             <span className="empty-index">HERMES / AUTO</span>
                             <h2>What should Hermes do?</h2>
                             <p>
-                                Hermes plans the work, validates a dependency graph, assigns each step
-                                to a capable local SLM, executes tools, and verifies the result.
+                                Hermes answers simple requests directly. Coding work gets an objective-specific
+                                plan, local SLM assignments, tool execution, and verification.
                             </p>
                             <div className="empty-context">
                                 <span>PROJECT</span>
@@ -704,7 +757,9 @@ function HermesView(props: HermesViewProps): JSX.Element {
                                 <article className={`message message-${message.role}`} key={message.id}>
                                     <div className="message-meta">
                                         <span>{message.role === "user" ? "YOU" : "HERMES"}</span>
-                                        {message.status && <small>{message.status}</small>}
+                                        {(message.status || message.modelId) && (
+                                            <small>{message.status ?? `MODEL · ${message.modelId}`}</small>
+                                        )}
                                     </div>
                                     <div className="message-body">
                                         {message.role === "assistant" && graph && (
@@ -766,7 +821,7 @@ function HermesView(props: HermesViewProps): JSX.Element {
                                 onChange={(event) => props.setSelectedModelId(event.target.value)}
                                 value={props.selectedModelId}
                             >
-                                <option value="auto">Auto · Hermes orchestrator</option>
+                                <option value="auto">Auto · adaptive Hermes routing</option>
                                 {props.mode === "chat" && (
                                     (props.snapshot?.models ?? [])
                                         .filter((model) => model.role !== "embedding")
@@ -784,7 +839,7 @@ function HermesView(props: HermesViewProps): JSX.Element {
                             <span aria-hidden="true">·</span>
                             <span>
                                 {props.selectedModelId === "auto"
-                                    ? "PLANNER + SPECIALIST ROUTING"
+                                    ? "DIRECT ANSWER OR PLANNED AGENT"
                                     : `DIRECT CHAT · ${props.selectedModel?.name ?? "NO MODEL"}`}
                             </span>
                         </div>

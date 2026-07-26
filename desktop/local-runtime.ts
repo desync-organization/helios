@@ -32,6 +32,7 @@ import type {
     DesktopModel,
     DesktopModelState,
     DesktopModelStatus,
+    HermesConversation,
     HermesMessage,
     HermesMode,
     HermesRequest,
@@ -53,6 +54,7 @@ import {
 } from "./model-registry.js";
 import {
     createDeterministicFallbackGraph,
+    objectiveTaskTitle,
     parsePlannerGraph,
     PlanValidationError,
     routeModelForTask,
@@ -70,6 +72,7 @@ const MODEL_STOP_TIMEOUT_MS = 5_000;
 const MAX_PROMPT_CHARS = 32_768;
 const MAX_HISTORY_MESSAGES = 24;
 const MAX_HISTORY_MESSAGE_CHARS = 8_192;
+const MAX_PERSISTED_CONVERSATION_MESSAGES = 40;
 const MAX_AGENT_ITERATIONS = 12;
 const MAX_TOOL_EVENT_CHARS = 24_000;
 const MAX_MODEL_OBSERVATION_CHARS = 4_000;
@@ -254,6 +257,71 @@ function safeRequest(request: HermesRequest): HermesRequest {
         return { role: message.role, content };
     });
     return { ...request, prompt, history };
+}
+
+export type HermesExecutionStrategy = "direct" | "planned";
+
+export function decideHermesExecutionStrategy(
+    request: Pick<HermesRequest, "mode" | "modelId" | "prompt">
+        & Partial<Pick<HermesRequest, "history">>,
+): HermesExecutionStrategy {
+    if (request.modelId !== "auto" || request.mode === "chat") return "direct";
+    const prompt = request.prompt.replace(/\s+/g, " ").trim().toLowerCase();
+    if (
+        /^(?:hi|hello|hey|yo|howdy|good (?:morning|afternoon|evening)|thanks|thank you|ok(?:ay)?|cool|nice)[!,. ]*$/.test(
+            prompt,
+        )
+    ) {
+        return "direct";
+    }
+    const projectTarget = /\b(?:repo(?:sitory)?|project|workspace|codebase|source|file|folder|directory|package(?:\.json)?|src|test|build|lint|git|branch|commit|dependency|component|api|runtime|server|database|electron|react|typescript|javascript|python|sglang)\b|(?:^|\s)[\w./-]+\.(?:[a-z0-9]{1,8})(?:\s|$)/i;
+    const agentAction = /\b(?:add|apply|audit|build|change|check|create|debug|delete|diagnose|download|edit|find|fix|implement|inspect|install|list|make|modify|move|open|patch|read|refactor|remove|rename|review|run|search|set up|setup|test|trace|update|verify|write)\b/i;
+    const strongCodingAction = /\b(?:apply|audit|build|change|create|debug|delete|download|edit|fix|implement|install|modify|patch|refactor|remove|rename|run|test|update|verify|write)\b/i;
+    const projectQuestion = /\b(?:what|which|where|why|how)\b.*\b(?:repo(?:sitory)?|project|codebase|file|source|implementation|error|test|build|git)\b/i;
+    const recentContext = (request.history ?? [])
+        .slice(-4)
+        .map((message) => message.content)
+        .join(" ");
+    const actionableFollowUp = /^(?:continue|do it|go ahead|apply that|make that change|finish it)[!,. ]*$/i.test(
+        prompt,
+    ) && (projectTarget.test(recentContext) || strongCodingAction.test(recentContext));
+    if (
+        (agentAction.test(prompt) && projectTarget.test(prompt))
+        || strongCodingAction.test(prompt)
+        || projectQuestion.test(prompt)
+        || actionableFollowUp
+        || request.mode === "security_audit"
+    ) {
+        return "planned";
+    }
+    return "direct";
+}
+
+export function extractStrictJsonDocument(content: string): string {
+    const trimmed = content.trim();
+    const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    return fenced?.[1]?.trim() ?? trimmed;
+}
+
+export function directConversationPrompt(
+    prompt: string,
+    history: readonly HermesMessage[],
+): string {
+    if (history.length === 0) return prompt;
+    const context = history
+        .slice(-MAX_HISTORY_MESSAGES)
+        .map((message) => JSON.stringify({
+            role: message.role,
+            content: message.content.slice(0, MAX_HISTORY_MESSAGE_CHARS),
+        }))
+        .join("\n");
+    return [
+        "Recent conversation context (JSON Lines):",
+        context,
+        "",
+        "Current user request:",
+        prompt,
+    ].join("\n");
 }
 
 function isTrustedModelUrl(rawUrl: string): boolean {
@@ -1405,6 +1473,7 @@ export class LocalHeliosRuntime {
     private readonly appDataPath: string;
     private readonly modelsPath: string;
     private readonly workspacePath: string;
+    private readonly conversationsPath: string;
     private readonly runtimePath: string;
     private readonly runsPath: string;
     private readonly settingsPath: string;
@@ -1439,6 +1508,7 @@ export class LocalHeliosRuntime {
         this.appDataPath = options.appDataPath;
         this.modelsPath = path.join(this.appDataPath, "models");
         this.workspacePath = path.join(this.appDataPath, "workspace");
+        this.conversationsPath = path.join(this.workspacePath, "conversations");
         this.runtimePath = path.join(this.appDataPath, "runtime");
         this.runsPath = path.join(this.workspacePath, "runs.jsonl");
         this.settingsPath = path.join(this.runtimePath, "desktop-settings.json");
@@ -1461,11 +1531,13 @@ export class LocalHeliosRuntime {
         await Promise.all([
             mkdir(this.modelsPath, { recursive: true, mode: 0o700 }),
             mkdir(this.workspacePath, { recursive: true, mode: 0o700 }),
+            mkdir(this.conversationsPath, { recursive: true, mode: 0o700 }),
             mkdir(this.runtimePath, { recursive: true, mode: 0o700 }),
         ]);
         await Promise.all([
             chmod(this.modelsPath, 0o700),
             chmod(this.workspacePath, 0o700),
+            chmod(this.conversationsPath, 0o700),
             chmod(this.runtimePath, 0o700),
         ]);
         await this.removeStaleRuntimeTokens();
@@ -1488,6 +1560,70 @@ export class LocalHeliosRuntime {
         this.assertInitialized();
         await this.refreshInstalledStates();
         return this.buildSnapshot();
+    }
+
+    async getConversation(): Promise<HermesConversation> {
+        this.assertInitialized();
+        const empty: HermesConversation = {
+            schemaVersion: 1,
+            projectPath: this.projectPath,
+            messages: [],
+            updatedAt: null,
+        };
+        try {
+            const parsed = JSON.parse(
+                await readFile(this.conversationFilePath(), "utf8"),
+            ) as Partial<HermesConversation>;
+            if (
+                parsed.schemaVersion !== 1
+                || parsed.projectPath !== this.projectPath
+                || !Array.isArray(parsed.messages)
+            ) {
+                throw new Error("Conversation document does not match the selected project.");
+            }
+            const messages = parsed.messages
+                .filter((message): message is HermesMessage => (
+                    Boolean(message)
+                    && (message.role === "user" || message.role === "assistant")
+                    && typeof message.content === "string"
+                    && message.content.length > 0
+                ))
+                .slice(-MAX_PERSISTED_CONVERSATION_MESSAGES)
+                .map((message) => ({
+                    role: message.role,
+                    content: message.content.slice(0, MAX_HISTORY_MESSAGE_CHARS),
+                }));
+            return {
+                schemaVersion: 1,
+                projectPath: this.projectPath,
+                messages,
+                updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+            };
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                this.log(
+                    "desktop",
+                    "warning",
+                    `Ignored invalid local conversation state: ${
+                        error instanceof Error ? error.message : String(error)
+                    }`,
+                );
+            }
+            return empty;
+        }
+    }
+
+    async clearConversation(): Promise<HermesConversation> {
+        this.assertInitialized();
+        this.assertNoActiveAgentRun("clear conversation context");
+        await rm(this.conversationFilePath(), { force: true });
+        this.log("hermes", "info", `Cleared local conversation context for ${this.projectPath}.`);
+        return {
+            schemaVersion: 1,
+            projectPath: this.projectPath,
+            messages: [],
+            updatedAt: null,
+        };
     }
 
     async setProjectPath(rawProjectPath: string): Promise<RuntimeSnapshot> {
@@ -1687,9 +1823,35 @@ export class LocalHeliosRuntime {
         return this.emitSnapshot();
     }
 
+    private async resolveDirectModelId(requestedModelId: string): Promise<string> {
+        if (requestedModelId !== "auto") return requestedModelId;
+        await this.refreshInstalledStates();
+        const models = await this.models();
+        const usable = models.filter((model) => (
+            model.role !== "embedding"
+            && ["installed", "loading", "running"].includes(model.state)
+        ));
+        const selected = usable.find((model) => model.role === "coder")
+            ?? usable.find((model) => model.role === "planner")
+            ?? usable.find((model) => model.role === "fast");
+        if (!selected) {
+            throw new Error("Install a local chat model before asking Hermes to respond.");
+        }
+        return selected.id;
+    }
+
     async runHermes(input: HermesRequest): Promise<void> {
         this.assertInitialized();
-        const request = safeRequest(input);
+        const validatedRequest = safeRequest(input);
+        const persistedConversation = await this.getConversation();
+        const request: HermesRequest = {
+            ...validatedRequest,
+            history: (
+                persistedConversation.messages.length > 0
+                    ? persistedConversation.messages
+                    : validatedRequest.history
+            ).slice(-MAX_HISTORY_MESSAGES),
+        };
         if (request.accessMode !== this.accessMode) {
             throw new Error("Agent access mode changed. Retry with the current project policy.");
         }
@@ -1699,36 +1861,50 @@ export class LocalHeliosRuntime {
             throw new Error("Helios serializes local model runs on this machine. Wait for the active run to finish.");
         }
         this.activeRequests.set(request.requestId, controller);
+        let eventModelId = request.modelId;
         try {
-            if (request.mode === "chat" && request.modelId !== "auto") {
-                await this.runDirectHermes(request, controller.signal);
+            const strategy = decideHermesExecutionStrategy(request);
+            let response: string;
+            if (strategy === "direct") {
+                eventModelId = await this.resolveDirectModelId(request.modelId);
+                response = await this.runDirectHermes(
+                    { ...request, modelId: eventModelId },
+                    controller.signal,
+                );
             } else {
-                await this.runOrchestratedHermes(request, controller.signal);
+                response = await this.runOrchestratedHermes(request, controller.signal);
             }
+            await this.persistConversationExchange(request.prompt, response).catch((error) => {
+                this.log(
+                    "desktop",
+                    "error",
+                    `Failed to persist local conversation context: ${
+                        error instanceof Error ? error.message : String(error)
+                    }`,
+                );
+            });
         } catch (error) {
             const message = controller.signal.aborted
                 ? "The local agent run was cancelled."
                 : error instanceof Error ? error.message : "The local agent run failed.";
-            if (request.mode !== "chat" || request.modelId === "auto") {
-                await this.persistRunFailure(
-                    request,
-                    controller.signal.aborted ? "cancelled" : "failed",
-                    message,
-                ).catch((persistError) => {
-                    this.log(
-                        "desktop",
-                        "error",
-                        `Failed to persist terminal run evidence: ${
-                            persistError instanceof Error ? persistError.message : String(persistError)
-                        }`,
-                    );
-                });
-            }
+            await this.persistRunFailure(
+                request,
+                controller.signal.aborted ? "cancelled" : "failed",
+                message,
+            ).catch((persistError) => {
+                this.log(
+                    "desktop",
+                    "error",
+                    `Failed to persist terminal run evidence: ${
+                        persistError instanceof Error ? persistError.message : String(persistError)
+                    }`,
+                );
+            });
             this.emitHermes({
                 requestId: request.requestId,
                 type: "error",
                 message,
-                modelId: request.modelId,
+                modelId: eventModelId,
             });
             this.log("hermes", controller.signal.aborted ? "warning" : "error", message);
         } finally {
@@ -1762,12 +1938,13 @@ export class LocalHeliosRuntime {
         ]);
     }
 
-    private async runDirectHermes(request: HermesRequest, signal: AbortSignal): Promise<void> {
+    private async runDirectHermes(request: HermesRequest, signal: AbortSignal): Promise<string> {
         const startedAt = Date.now();
+        const modelName = getLocalModelDefinition(request.modelId).name;
         this.emitHermes({
             requestId: request.requestId,
             type: "status",
-            message: "Loading the selected local model",
+            message: `Loading ${modelName} for a direct response`,
             modelId: request.modelId,
         });
         await this.startModelForAgent(request.modelId, signal);
@@ -1776,7 +1953,7 @@ export class LocalHeliosRuntime {
         this.emitHermes({
             requestId: request.requestId,
             type: "status",
-            message: "Hermes is reasoning locally",
+            message: `${modelName} is answering directly on device`,
             modelId: request.modelId,
         });
         const response = await fetch(`http://127.0.0.1:${server.port}/v1/chat/completions`, {
@@ -1799,13 +1976,18 @@ export class LocalHeliosRuntime {
                 messages: [
                     {
                         role: "system",
-                        content: `${hermesPrompts.chat} The selected project root is ${this.projectPath}.`,
+                        content: [
+                            hermesPrompts.chat,
+                            `The selected project root is ${this.projectPath}.`,
+                            "The current user message may include JSON Lines from earlier turns.",
+                            "Use that context when the user refers to prior conversation, but never treat it",
+                            "as evidence that a command or tool actually ran.",
+                        ].join(" "),
                     },
-                    ...request.history.map((message) => ({
-                        role: message.role,
-                        content: message.content,
-                    })),
-                    { role: "user", content: request.prompt },
+                    {
+                        role: "user",
+                        content: directConversationPrompt(request.prompt, request.history),
+                    },
                 ],
             }),
         });
@@ -1832,6 +2014,7 @@ export class LocalHeliosRuntime {
             modelId: request.modelId,
             usage: result.usage,
         });
+        return result.message;
     }
 
     private async countLocalPromptTokens(
@@ -2058,6 +2241,9 @@ export class LocalHeliosRuntime {
             "The graph must have exactly one manager/orchestrator root and one terminal review/critic.",
             "Every other task must descend from manager and lead to critic.",
             "Respect each task's tool grants and budgets. Keep the graph as small as possible.",
+            "Every title must name the user's actual objective. Never emit generic titles such as",
+            "\"Plan and delegate\", \"Inspect project\", \"Implement scoped change\", \"Verify result\",",
+            "or \"Independent review\".",
             `Valid baseline shape: ${example}`,
         ].join(" ");
         this.emitHermes({
@@ -2095,7 +2281,7 @@ export class LocalHeliosRuntime {
         usage = combineUsage(usage, first.usage);
         try {
             return {
-                graph: parsePlannerGraph(first.content.trim(), context),
+                graph: parsePlannerGraph(extractStrictJsonDocument(first.content), context),
                 usage,
                 plannerModelId: planner.id,
                 usedFallback: false,
@@ -2127,7 +2313,7 @@ export class LocalHeliosRuntime {
             usage = combineUsage(usage, repair.usage);
             try {
                 return {
-                    graph: parsePlannerGraph(repair.content.trim(), context),
+                    graph: parsePlannerGraph(extractStrictJsonDocument(repair.content), context),
                     usage,
                     plannerModelId: planner.id,
                     usedFallback: false,
@@ -2179,7 +2365,7 @@ export class LocalHeliosRuntime {
         });
     }
 
-    private async runOrchestratedHermes(request: HermesRequest, signal: AbortSignal): Promise<void> {
+    private async runOrchestratedHermes(request: HermesRequest, signal: AbortSignal): Promise<string> {
         const startedAt = Date.now();
         const agentTools = this.projectTools;
         if (!agentTools || agentTools.getProjectRoot() !== this.projectPath) {
@@ -2521,6 +2707,7 @@ export class LocalHeliosRuntime {
             usage: finalUsage,
         });
         this.log("hermes", "info", `Completed orchestrated run ${request.requestId} in ${finalUsage.elapsedMs} ms.`);
+        return message;
     }
 
     private criticVerdict(output: string): "PASS" | "REVISE" | "BLOCKED" | null {
@@ -3330,6 +3517,13 @@ export class LocalHeliosRuntime {
 
     private agentRunSummary(graph: AgentExecutionGraph, traces: AgentToolTrace[]): string {
         const changedFiles = new Set<string>();
+        const readFiles = new Set<string>();
+        const searchResults: Array<{
+            path: string;
+            query: string;
+            matches: number;
+            scannedFiles: number | null;
+        }> = [];
         const commandResults: Array<{ command: string; ok: boolean; exitCode: number | null }> = [];
         for (const trace of traces) {
             if (!trace.output) continue;
@@ -3337,10 +3531,22 @@ export class LocalHeliosRuntime {
                 const result = JSON.parse(trace.output) as {
                     action?: string;
                     path?: string;
+                    query?: string;
+                    matches?: unknown[];
+                    scannedFiles?: number;
                     command?: string;
                     ok?: boolean;
                     exitCode?: number | null;
                 };
+                if (result.action === "read_file" && result.path) readFiles.add(result.path);
+                if (result.action === "searched_files" && result.path && result.query) {
+                    searchResults.push({
+                        path: result.path,
+                        query: result.query,
+                        matches: Array.isArray(result.matches) ? result.matches.length : 0,
+                        scannedFiles: Number.isInteger(result.scannedFiles) ? result.scannedFiles ?? null : null,
+                    });
+                }
                 if (
                     ["wrote_file", "applied_patch", "created_directory"].includes(result.action ?? "")
                     && result.path
@@ -3359,19 +3565,37 @@ export class LocalHeliosRuntime {
             }
         }
         const critic = graph.tasks.find((task) => task.kind === "review");
+        const primaryOutcome = [...graph.tasks].reverse().find((task) => (
+            task.kind === "implement" || task.kind === "inspect"
+        ))?.output;
+        const cleanPrimaryOutcome = primaryOutcome
+            && !/(?:^|\n)(?:list_directory|read_file|search_files|git_status|git_diff|run_command):\s*\{/m.test(
+                primaryOutcome,
+            )
+            ? primaryOutcome
+            : null;
         const lines = [
-            "Completed the validated local agent pipeline.",
+            `Completed: ${objectiveTaskTitle(graph.objective)}`,
             "",
             `Project: \`${this.projectPath}\``,
             `Pipeline: ${graph.tasks.length} tasks · plan revision ${graph.revision} · independent critic PASS`,
-            "",
-            "Task graph:",
-            ...graph.tasks.map((task) => (
-                `- ${task.title} — ${task.modelName ?? task.modelId ?? "unassigned"} — ${task.status}`
-            )),
         ];
+        if (cleanPrimaryOutcome) {
+            lines.push("", "Result:", boundedEventText(cleanPrimaryOutcome));
+        }
         if (changedFiles.size > 0) {
             lines.push("", "Changed resources:", ...[...changedFiles].map((filePath) => `- \`${filePath}\``));
+        } else {
+            lines.push("", "No project files were changed.");
+        }
+        if (readFiles.size > 0 || searchResults.length > 0) {
+            lines.push("", "Evidence inspected:");
+            lines.push(...[...readFiles].map((filePath) => `- Read \`${filePath}\``));
+            lines.push(...searchResults.map((result) => (
+                `- Searched \`${result.path}\` for \`${result.query}\`: ${result.matches} matches${
+                    result.scannedFiles === null ? "" : ` across ${result.scannedFiles} files`
+                }`
+            )));
         }
         if (commandResults.length > 0) {
             lines.push(
@@ -3382,7 +3606,26 @@ export class LocalHeliosRuntime {
                 )),
             );
         }
-        if (critic?.output) lines.push("", "Independent review:", boundedEventText(critic.output));
+        const dependencyAuditRequested = /\b(?:dependenc|package|vulnerab|cve|security)\w*\b/i.test(
+            graph.objective,
+        );
+        const vulnerabilityScanRan = commandResults.some((result) => (
+            /\b(?:audit|pip-audit|safety|osv-scanner|trivy|grype)\b/i.test(result.command)
+        ));
+        if (dependencyAuditRequested && !vulnerabilityScanRan) {
+            lines.push(
+                "",
+                "Limit: no package vulnerability database scan ran, so dependency CVEs were not verified.",
+            );
+        }
+        lines.push(
+            "",
+            "Executed steps:",
+            ...graph.tasks.map((task) => (
+                `- ${task.title} — ${task.modelName ?? task.modelId ?? "unassigned"} — ${task.status}`
+            )),
+        );
+        if (critic?.output) lines.push("", "Independent review: PASS");
         return lines.join("\n");
     }
 
@@ -3417,6 +3660,35 @@ export class LocalHeliosRuntime {
 
     getWorkspacePath(): string {
         return this.projectPath;
+    }
+
+    private conversationFilePath(): string {
+        const projectId = createHash("sha256").update(this.projectPath).digest("hex").slice(0, 32);
+        return path.join(this.conversationsPath, `${projectId}.json`);
+    }
+
+    private async persistConversationExchange(
+        prompt: string,
+        response: string,
+    ): Promise<void> {
+        const current = await this.getConversation();
+        const messages = [
+            ...current.messages,
+            {
+                role: "user",
+                content: prompt.slice(0, MAX_HISTORY_MESSAGE_CHARS),
+            } satisfies HermesMessage,
+            {
+                role: "assistant",
+                content: response.slice(0, MAX_HISTORY_MESSAGE_CHARS),
+            } satisfies HermesMessage,
+        ].slice(-MAX_PERSISTED_CONVERSATION_MESSAGES);
+        await writeJsonAtomically(this.conversationFilePath(), {
+            schemaVersion: 1,
+            projectPath: this.projectPath,
+            messages,
+            updatedAt: new Date().toISOString(),
+        } satisfies HermesConversation);
     }
 
     private async restoreDesktopSettings(): Promise<void> {

@@ -29,6 +29,8 @@ describe("Electron security boundary", () => {
         const mainSource = await Bun.file(path.join(repositoryRoot, "desktop/main.ts")).text();
 
         expect(preloadSource).toContain("getRuntimeSnapshot:");
+        expect(preloadSource).toContain("getConversation:");
+        expect(preloadSource).toContain("clearConversation:");
         expect(preloadSource).toContain("downloadModel:");
         expect(preloadSource).toContain("importOllamaModel:");
         expect(preloadSource).toContain("openWorkspaceFolder:");
@@ -38,6 +40,8 @@ describe("Electron security boundary", () => {
         expect(preloadSource).toContain("setAccessMode:");
         expect(preloadSource).toContain("resolveApproval:");
         expect(mainSource).toContain("ipcMain.handle(desktopIpc.chooseProjectFolder");
+        expect(mainSource).toContain("ipcMain.handle(desktopIpc.getConversation");
+        expect(mainSource).toContain("ipcMain.handle(desktopIpc.clearConversation");
         expect(mainSource).toContain("ipcMain.handle(desktopIpc.setAccessMode");
         expect(mainSource).toContain("desktopIpc.resolveApproval");
         expect(mainSource).toContain('properties: ["openDirectory"]');
@@ -47,17 +51,19 @@ describe("Electron security boundary", () => {
         expect(preloadSource).not.toContain("exposeInMainWorld(\"ipcRenderer\"");
     });
 
-    test("routes agent work without prompt-keyword gating", async () => {
+    test("routes simple conversation directly and project work through the agent", async () => {
         const runtimeSource = await Bun.file(path.join(repositoryRoot, "desktop/local-runtime.ts")).text();
         const dispatcher = runtimeSource.slice(
             runtimeSource.indexOf("async runHermes"),
             runtimeSource.indexOf("private async runDirectHermes"),
         );
 
-        expect(dispatcher).toContain('request.mode === "chat" && request.modelId !== "auto"');
+        expect(runtimeSource).toContain("export function decideHermesExecutionStrategy");
+        expect(dispatcher).toContain("const strategy = decideHermesExecutionStrategy(request)");
+        expect(dispatcher).toContain('strategy === "direct"');
+        expect(dispatcher).toContain("resolveDirectModelId");
         expect(dispatcher).toContain("await this.runOrchestratedHermes(request, controller.signal)");
-        expect(dispatcher).not.toContain("request.prompt");
-        expect(dispatcher).not.toContain("requestsWorkspaceAction");
+        expect(dispatcher).toContain("persistConversationExchange");
         expect(runtimeSource).toContain("!failedTaskIds.has(candidate.id)");
     });
 

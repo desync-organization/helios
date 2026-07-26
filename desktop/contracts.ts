@@ -202,6 +202,13 @@ export type HermesMessage = {
     content: string;
 };
 
+export type HermesConversation = {
+    schemaVersion: 1;
+    projectPath: string;
+    messages: HermesMessage[];
+    updatedAt: string | null;
+};
+
 export type HermesRequest = {
     requestId: string;
     modelId: string;
@@ -287,6 +294,8 @@ export type RuntimeLogEvent = {
 export type DesktopBridge = {
     isDesktop: true;
     getRuntimeSnapshot: () => Promise<RuntimeSnapshot>;
+    getConversation: () => Promise<HermesConversation>;
+    clearConversation: () => Promise<HermesConversation>;
     downloadModel: (modelId: string) => Promise<RuntimeSnapshot>;
     importOllamaModel: (modelId: string) => Promise<RuntimeSnapshot>;
     startModel: (modelId: string) => Promise<RuntimeSnapshot>;
@@ -307,6 +316,8 @@ export type DesktopBridge = {
 
 export const desktopIpc = {
     getRuntimeSnapshot: "helios:runtime:snapshot",
+    getConversation: "helios:conversation:get",
+    clearConversation: "helios:conversation:clear",
     downloadModel: "helios:model:download",
     importOllamaModel: "helios:model:import-ollama",
     startModel: "helios:model:start",
