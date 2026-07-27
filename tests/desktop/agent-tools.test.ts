@@ -6,6 +6,7 @@ import {
     mkdir,
     mkdtemp,
     readFile,
+    realpath,
     rename,
     rm,
     symlink,
@@ -419,6 +420,49 @@ describe("project-scoped agent tools", () => {
         }
     });
 
+    test("runs Full Access commands as the signed-in user in any local directory", async () => {
+        const { tools } = await createProject();
+        const outsidePath = await mkdtemp(path.join(tmpdir(), "helios-agent-host-"));
+        temporaryPaths.push(outsidePath);
+        const originalValue = process.env.HELIOS_AGENT_TOOL_TEST_SECRET;
+        process.env.HELIOS_AGENT_TOOL_TEST_SECRET = "inherited-by-full-access";
+        try {
+            const result = JSON.parse(await tools.execute(toolCall("run_command", {
+                command: "printf '%s' \"$HELIOS_AGENT_TOOL_TEST_SECRET\" > inherited.txt",
+                cwd: outsidePath,
+            }), {
+                hostAccess: true,
+            })) as {
+                ok: boolean;
+                cwd: string;
+                scope: string;
+            };
+
+            expect(result).toMatchObject({
+                ok: true,
+                cwd: await realpath(outsidePath),
+                scope: "host",
+            });
+            expect(await readFile(path.join(outsidePath, "inherited.txt"), "utf8"))
+                .toBe("inherited-by-full-access");
+        } finally {
+            if (originalValue === undefined) {
+                delete process.env.HELIOS_AGENT_TOOL_TEST_SECRET;
+            } else {
+                process.env.HELIOS_AGENT_TOOL_TEST_SECRET = originalValue;
+            }
+        }
+    });
+
+    test("rejects an off-project working directory without Full Access", async () => {
+        const { tools } = await createProject();
+
+        await expect(tools.execute(toolCall("run_command", {
+            command: "pwd",
+            cwd: tmpdir(),
+        }))).rejects.toThrow("requires Full Access");
+    });
+
     test("runs ordinary commands directly and identifies risky or sensitive syntax", () => {
         expect(classifyAgentCommandRisk("bun test")).toEqual({
             level: "medium",
@@ -467,5 +511,116 @@ describe("project-scoped agent tools", () => {
         });
         setTimeout(() => controller.abort(), 50);
         await expect(running).rejects.toMatchObject({ name: "AbortError" });
+    });
+
+    test("starts and reuses a declared development server without modifying project files", async () => {
+        const { rootPath, tools } = await createProject();
+        await writeFile(path.join(rootPath, "package.json"), JSON.stringify({
+            scripts: {
+                dev: "node -e \"require('http').createServer((_,r)=>r.end('ok')).listen(0,'127.0.0.1',function(){console.log('http://127.0.0.1:'+this.address().port)})\"",
+            },
+        }));
+        await writeFile(path.join(rootPath, "bun.lock"), "");
+        try {
+            const first = JSON.parse(await tools.execute(toolCall("start_dev_server", {
+                script: "dev",
+            }))) as {
+                ok: boolean;
+                pid: number;
+                url: string;
+                reused: boolean;
+            };
+            const second = JSON.parse(await tools.execute(toolCall("start_dev_server", {
+                script: "dev",
+            }))) as {
+                pid: number;
+                url: string;
+                reused: boolean;
+            };
+
+            expect(first.ok).toBe(true);
+            expect(first.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+            expect(first.reused).toBe(false);
+            expect(second).toMatchObject({
+                pid: first.pid,
+                url: first.url,
+                reused: true,
+            });
+            expect(await readFile(path.join(rootPath, "package.json"), "utf8"))
+                .toContain("\"dev\"");
+        } finally {
+            await tools.shutdown();
+        }
+    });
+
+    test("rejects undeclared development scripts", async () => {
+        const { rootPath, tools } = await createProject();
+        await writeFile(path.join(rootPath, "package.json"), JSON.stringify({
+            scripts: { build: "printf built" },
+        }));
+
+        await expect(tools.execute(toolCall("start_dev_server", {
+            script: "dev",
+        }))).rejects.toThrow("does not declare");
+    });
+
+    test("does not mistake a printed URL from a failed script for a live server", async () => {
+        const { rootPath, tools } = await createProject();
+        await writeFile(path.join(rootPath, "package.json"), JSON.stringify({
+            scripts: {
+                dev: "node -e \"console.error('http://localhost:4321'); process.exit(1)\"",
+            },
+        }));
+        await writeFile(path.join(rootPath, "bun.lock"), "");
+
+        await expect(tools.execute(toolCall("start_dev_server", {
+            script: "dev",
+        }))).rejects.toThrow("exited before it reported a local URL");
+    });
+
+    test("tracks and stops a daemonized development server by its reported PID", async () => {
+        const { rootPath, tools } = await createProject();
+        await mkdir(path.join(rootPath, ".astro"));
+        await writeFile(path.join(rootPath, "server.mjs"), [
+            "import { createServer } from \"node:http\";",
+            "createServer((_request, response) => response.end(\"ok\"))",
+            "    .listen(43199, \"127.0.0.1\");",
+            "",
+        ].join("\n"));
+        await writeFile(path.join(rootPath, "launcher.mjs"), [
+            "import { spawn } from \"node:child_process\";",
+            "import { writeFile } from \"node:fs/promises\";",
+            "const child = spawn(process.execPath, [\"server.mjs\"], {",
+            "    cwd: process.cwd(),",
+            "    detached: true,",
+            "    stdio: \"ignore\",",
+            "});",
+            "child.unref();",
+            "const url = \"http://127.0.0.1:43199\";",
+            "await writeFile(\".astro/dev.json\", JSON.stringify({ pid: child.pid, url }));",
+            "console.log(url);",
+            "",
+        ].join("\n"));
+        await writeFile(path.join(rootPath, "package.json"), JSON.stringify({
+            scripts: {
+                dev: "node launcher.mjs # astro dev",
+            },
+        }));
+        await writeFile(path.join(rootPath, "bun.lock"), "");
+
+        const result = JSON.parse(await tools.execute(toolCall("start_dev_server", {
+            script: "dev",
+        }))) as {
+            managed: boolean;
+            pid: number;
+            url: string;
+        };
+        expect(result.managed).toBe(true);
+        expect(result.pid).toBeGreaterThan(0);
+        expect(await fetch(result.url).then((response) => response.text())).toBe("ok");
+
+        await tools.shutdown();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await expect(fetch(result.url)).rejects.toThrow();
     });
 });

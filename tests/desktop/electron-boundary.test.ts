@@ -67,20 +67,21 @@ describe("Electron security boundary", () => {
         expect(runtimeSource).toContain("!failedTaskIds.has(candidate.id)");
     });
 
-    test("keeps project grants immutable during runs and full access session-only", async () => {
+    test("keeps project grants immutable and makes confirmed Full Access session-only", async () => {
         const runtimeSource = await Bun.file(path.join(repositoryRoot, "desktop/local-runtime.ts")).text();
         const mainSource = await Bun.file(path.join(repositoryRoot, "desktop/main.ts")).text();
 
         expect(runtimeSource).toContain('this.assertNoActiveAgentRun("change the selected project")');
         expect(runtimeSource).toContain('this.assertNoActiveAgentRun("change the agent access policy")');
         expect(runtimeSource).toContain('accessMode: this.accessMode === "full" ? "project" : this.accessMode');
-        expect(runtimeSource).toContain('request.accessMode === "project"');
+        expect(runtimeSource).toContain('if (accessMode === "full") return false');
         expect(runtimeSource).toContain("Boolean(risk?.requiresApproval)");
-        expect(runtimeSource).toContain("Boolean(risk?.sensitive)");
+        expect(runtimeSource).toContain('hostAccess: request.accessMode === "full"');
         expect(runtimeSource).toContain("private projectTools: LocalAgentTools | null = null");
         expect(runtimeSource).toContain("agentTools.assertProjectAccess()");
         expect(runtimeSource).not.toContain("const agentTools = new LocalAgentTools(this.projectPath)");
         expect(mainSource).toContain('title: "Enable Full Access?"');
+        expect(mainSource).toContain("signed-in computer user without per-command approval");
         expect(mainSource).toContain("Full Access resets when Helios restarts.");
     });
 

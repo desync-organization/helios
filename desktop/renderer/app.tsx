@@ -65,7 +65,7 @@ const accessModeLabels: Array<{
 }> = [
     { id: "ask", label: "Ask", description: "Ask before commands and project mutations" },
     { id: "project", label: "Project", description: "Run normal project work; ask for risky commands" },
-    { id: "full", label: "Full access", description: "Ask only for sensitive, destructive, or external actions" },
+    { id: "full", label: "Full access", description: "Execute as your signed-in computer user after one session confirmation" },
 ];
 
 const initialLogs: RuntimeLogEvent[] = [{

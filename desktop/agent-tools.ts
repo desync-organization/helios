@@ -11,6 +11,7 @@ import {
     lstat,
     mkdir,
     open,
+    readFile,
     readdir,
     realpath,
     rename,
@@ -30,6 +31,8 @@ const MAX_SEARCH_FILES = 20_000;
 const MAX_SEARCH_RESULTS = 1_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const MAX_COMMAND_TIMEOUT_MS = 120_000;
+const DEV_SERVER_START_TIMEOUT_MS = 30_000;
+const DEV_SERVER_OUTPUT_BYTES = 64 * 1024;
 const PROCESS_STOP_GRACE_MS = 750;
 const SEARCH_IGNORED_DIRECTORIES = new Set([
     ".git",
@@ -58,6 +61,7 @@ export type AgentCommandRisk = {
 export type AgentToolExecutionOptions = {
     signal?: AbortSignal;
     onCommandOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
+    hostAccess?: boolean;
 };
 
 type ToolArguments = Record<string, unknown>;
@@ -82,6 +86,53 @@ type ProjectRootIdentity = {
     device: bigint;
     inode: bigint;
 };
+
+type ManagedProjectServer = {
+    script: string;
+    command: string;
+    process: ChildProcess | null;
+    pid: number;
+    url: string | null;
+};
+
+function processIsAlive(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+}
+
+function isLocalDevelopmentUrl(rawUrl: string): boolean {
+    try {
+        const url = new URL(rawUrl);
+        return ["http:", "https:"].includes(url.protocol)
+            && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+            && Boolean(url.port);
+    } catch {
+        return false;
+    }
+}
+
+async function probeLocalDevelopmentUrl(rawUrl: string): Promise<boolean> {
+    if (!isLocalDevelopmentUrl(rawUrl)) return false;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 1_500);
+    try {
+        const response = await fetch(rawUrl, {
+            method: "GET",
+            redirect: "manual",
+            signal: controller.signal,
+        });
+        await response.body?.cancel();
+        return true;
+    } catch {
+        return false;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
 
 const highRiskCommandPatterns: Array<{
     pattern: RegExp;
@@ -230,7 +281,10 @@ export const agentToolDefinitions = [
                     content: { type: "string", description: "Complete replacement content." },
                     expectedSha256: {
                         type: "string",
-                        description: "Optional expected SHA-256 of the existing file. Use only for replacing a known version.",
+                        description: [
+                            "Optional exact 64-character lowercase SHA-256 returned by read_file.",
+                            "Omit this field when creating a new file or when the exact digest is unknown.",
+                        ].join(" "),
                     },
                 },
                 required: ["path", "content"],
@@ -251,7 +305,10 @@ export const agentToolDefinitions = [
                     newText: { type: "string", description: "Exact replacement text." },
                     expectedSha256: {
                         type: "string",
-                        description: "Optional expected SHA-256 of the complete existing file.",
+                        description: [
+                            "Optional exact 64-character lowercase SHA-256 returned by read_file.",
+                            "Omit this field when the exact digest is unknown.",
+                        ].join(" "),
                     },
                 },
                 required: ["path", "oldText", "newText"],
@@ -289,17 +346,46 @@ export const agentToolDefinitions = [
     {
         type: "function",
         function: {
-            name: "run_command",
+            name: "start_dev_server",
             description: [
-                "Run a bounded, non-interactive shell command in the selected project.",
-                "Normal project checks run directly; policy requests approval only for risky or sensitive actions.",
-                "For verification, prefer the project's declared test, lint, build, or static-check command.",
-                "Never launch a GUI application or interactive terminal program.",
+                "Start one package script declared by the selected project and keep it running under Helios.",
+                "Use this only when the user asks to run, start, serve, launch, or preview the existing project.",
+                "Prefer dev, then start, serve, or preview according to package.json.",
+                "This tool never writes project files and succeeds only after the server reports a local URL.",
             ].join(" "),
             parameters: {
                 type: "object",
                 properties: {
-                    command: { type: "string", description: "Shell command to run in the project root." },
+                    script: {
+                        type: "string",
+                        description: "Exact script name declared in package.json, such as dev, start, serve, or preview.",
+                    },
+                },
+                required: ["script"],
+                additionalProperties: false,
+            },
+        },
+    },
+    {
+        type: "function",
+        function: {
+            name: "run_command",
+            description: [
+                "Run a bounded shell command on the user's computer.",
+                "Ask and Project access run with a sanitized environment in the selected project.",
+                "Full Access runs as the signed-in user with their inherited environment and may use any local working directory.",
+                "Normal project checks run directly; policy requests approval only for risky or sensitive actions.",
+                "For verification, prefer the project's declared test, lint, build, or static-check command.",
+                "Commands do not receive an interactive terminal, but Full Access may launch desktop applications.",
+            ].join(" "),
+            parameters: {
+                type: "object",
+                properties: {
+                    command: { type: "string", description: "Shell command to run." },
+                    cwd: {
+                        type: "string",
+                        description: "Optional working directory. Full Access accepts absolute or project-relative local paths.",
+                    },
                     timeoutMs: { type: "integer", minimum: 100, maximum: MAX_COMMAND_TIMEOUT_MS },
                 },
                 required: ["command"],
@@ -608,6 +694,7 @@ export function classifyAgentCommandRisk(command: string): AgentCommandRisk {
 export class LocalAgentTools {
     private readonly projectRoot: string;
     private readonly projectRootIdentity: ProjectRootIdentity;
+    private devServer: ManagedProjectServer | null = null;
 
     constructor(projectRoot: string) {
         this.projectRoot = path.resolve(projectRoot);
@@ -661,11 +748,57 @@ export class LocalAgentTools {
                 return this.gitStatus(options);
             case "git_diff":
                 return this.gitDiff(argumentsObject, options);
+            case "start_dev_server":
+                return this.startDevServer(argumentsObject, options);
             case "run_command":
                 return this.runCommand(argumentsObject, options);
             default:
                 throw new Error("Hermes requested an unsupported agent tool.");
         }
+    }
+
+    async shutdown(): Promise<void> {
+        const server = this.devServer;
+        this.devServer = null;
+        if (!server) return;
+        if (!server.process) {
+            if (!processIsAlive(server.pid)) return;
+            try {
+                process.kill(process.platform === "win32" ? server.pid : -server.pid, "SIGINT");
+            } catch {
+                // The final liveness check below is authoritative.
+            }
+            const deadline = Date.now() + 2_000;
+            while (processIsAlive(server.pid) && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            if (processIsAlive(server.pid)) {
+                try {
+                    process.kill(process.platform === "win32" ? server.pid : -server.pid, "SIGKILL");
+                } catch {
+                    // The process may have exited between the liveness check and signal.
+                }
+            }
+            await this.removeStaleAstroServerState(server.pid);
+            return;
+        }
+        const foregroundProcess = server.process;
+        if (foregroundProcess.exitCode !== null) return;
+        terminateProcessTree(foregroundProcess);
+        await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = (): void => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(forceTimer);
+                resolve();
+            };
+            const forceTimer = setTimeout(() => {
+                terminateProcessTree(foregroundProcess, true);
+                finish();
+            }, PROCESS_STOP_GRACE_MS);
+            foregroundProcess.once("close", finish);
+        });
     }
 
     private assertProjectRootIdentity(): void {
@@ -1224,10 +1357,29 @@ export class LocalAgentTools {
         argumentsObject: ToolArguments,
         options: AgentToolExecutionOptions,
     ): Promise<string> {
-        this.assertProjectRootIdentity();
+        const hostAccess = options.hostAccess === true;
+        const requestedCwd = optionalString(argumentsObject, "cwd")?.trim();
+        if (requestedCwd && !hostAccess) {
+            throw new Error("A custom command working directory requires Full Access.");
+        }
+        if (!hostAccess || !requestedCwd) this.assertProjectRootIdentity();
         const command = requiredString(argumentsObject, "command").trim();
         if (command.length === 0 || command.length > 16_384 || command.includes("\0")) {
             throw new Error("Command length is invalid.");
+        }
+        let commandCwd = this.projectRoot;
+        if (requestedCwd) {
+            if (requestedCwd.includes("\0") || requestedCwd.length > MAX_PATH_CHARS) {
+                throw new Error("Command working directory is invalid.");
+            }
+            const candidateCwd = path.isAbsolute(requestedCwd)
+                ? requestedCwd
+                : path.resolve(this.projectRoot, requestedCwd);
+            commandCwd = await realpath(candidateCwd);
+            const cwdDetails = await stat(commandCwd);
+            if (!cwdDetails.isDirectory()) {
+                throw new Error("Command working directory must be a local directory.");
+            }
         }
         const timeoutMs = boundedInteger(
             argumentsObject,
@@ -1241,21 +1393,338 @@ export class LocalAgentTools {
         const result = await captureProcess(
             shell.executable,
             shell.args(command),
-            this.projectRoot,
+            commandCwd,
             {
                 signal: options.signal,
                 timeoutMs,
                 onOutput: options.onCommandOutput,
+                environment: hostAccess ? { ...process.env } : safeEnvironment(),
             },
         );
         return JSON.stringify({
             ok: result.exitCode === 0 && !result.timedOut && !result.truncated,
             action: "ran_command",
             command,
-            cwd: this.projectRoot,
+            cwd: commandCwd,
+            scope: hostAccess ? "host" : "project",
             risk,
             ...result,
         });
+    }
+
+    private async startDevServer(
+        argumentsObject: ToolArguments,
+        options: AgentToolExecutionOptions,
+    ): Promise<string> {
+        this.assertProjectRootIdentity();
+        const script = requiredString(argumentsObject, "script").trim();
+        if (!/^[a-zA-Z0-9:_-]{1,128}$/.test(script)) {
+            throw new Error("Development script names may contain only letters, numbers, colons, underscores, and hyphens.");
+        }
+        const manifestPath = path.join(this.projectRoot, "package.json");
+        await this.assertNoSymlinkComponents(manifestPath);
+        await this.assertResolvedInsideProject(manifestPath);
+        const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+            scripts?: Record<string, unknown>;
+        };
+        if (
+            !manifest.scripts
+            || typeof manifest.scripts !== "object"
+            || Array.isArray(manifest.scripts)
+            || typeof manifest.scripts[script] !== "string"
+        ) {
+            throw new Error(`package.json does not declare a '${script}' script.`);
+        }
+        if (
+            this.devServer
+            && (
+                this.devServer.process
+                    ? this.devServer.process.exitCode === null
+                    : processIsAlive(this.devServer.pid)
+            )
+            && this.devServer.script === script
+            && this.devServer.url
+            && await probeLocalDevelopmentUrl(this.devServer.url)
+        ) {
+            return JSON.stringify({
+                ok: true,
+                action: "started_dev_server",
+                script,
+                command: this.devServer.command,
+                cwd: this.projectRoot,
+                pid: this.devServer.pid,
+                url: this.devServer.url,
+                reused: true,
+                managed: true,
+            });
+        }
+        await this.shutdown();
+        throwIfAborted(options.signal);
+
+        const runner = await this.projectPackageRunner();
+        const scriptCommand = manifest.scripts[script] as string;
+        let astroServer = /\bastro\s+dev\b/.test(scriptCommand)
+            ? await this.existingAstroServer()
+            : null;
+        if (
+            astroServer?.alive
+            && await probeLocalDevelopmentUrl(astroServer.url)
+        ) {
+            return JSON.stringify({
+                ok: true,
+                action: "started_dev_server",
+                script,
+                command: `${runner.executable} run ${script}`,
+                cwd: this.projectRoot,
+                pid: astroServer.pid,
+                url: astroServer.url,
+                reused: true,
+                managed: false,
+            });
+        }
+        let recoveredStaleRuntimeState = false;
+        if (astroServer && !astroServer.alive) {
+            await this.removeStaleAstroServerState(astroServer.pid);
+            astroServer = null;
+            recoveredStaleRuntimeState = true;
+        }
+        const runnerArguments = ["run", script];
+        const command = `${runner.executable} ${runnerArguments.join(" ")}`;
+        const child = spawn(runner.executable, runnerArguments, {
+            cwd: this.projectRoot,
+            detached: process.platform !== "win32",
+            env: {
+                ...safeEnvironment(),
+                BROWSER: "none",
+                HOST: "127.0.0.1",
+                NODE_ENV: "development",
+            },
+            shell: false,
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        const server: ManagedProjectServer = {
+            script,
+            command,
+            process: child,
+            pid: child.pid ?? 0,
+            url: null,
+        };
+        this.devServer = server;
+        let stdout = "";
+        let stderr = "";
+        const append = (stream: "stdout" | "stderr", chunk: Buffer): void => {
+            const text = chunk.toString("utf8");
+            options.onCommandOutput?.(stream, text);
+            if (stream === "stdout") {
+                stdout = `${stdout}${text}`.slice(-DEV_SERVER_OUTPUT_BYTES);
+            } else {
+                stderr = `${stderr}${text}`.slice(-DEV_SERVER_OUTPUT_BYTES);
+            }
+        };
+        child.stdout?.on("data", (chunk: Buffer) => append("stdout", chunk));
+        child.stderr?.on("data", (chunk: Buffer) => append("stderr", chunk));
+        try {
+            const url = await new Promise<string>((resolve, reject) => {
+                let settled = false;
+                let timeout: ReturnType<typeof setTimeout> | null = null;
+                let readinessTimer: ReturnType<typeof setTimeout> | null = null;
+                let reportedUrl: string | null = null;
+                const cleanup = (): void => {
+                    if (timeout) clearTimeout(timeout);
+                    if (readinessTimer) clearTimeout(readinessTimer);
+                    options.signal?.removeEventListener("abort", handleAbort);
+                    child.stdout?.off("data", detectReadiness);
+                    child.stderr?.off("data", detectReadiness);
+                    child.off("error", handleError);
+                    child.off("close", handleClose);
+                };
+                const finish = (error: Error | null, readyUrl?: string): void => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    if (error) {
+                        reject(error);
+                    } else if (readyUrl) {
+                        resolve(readyUrl);
+                    }
+                };
+                const detectReadiness = (chunk: Buffer): void => {
+                    const text = chunk.toString("utf8")
+                        .replace(/\u001b\[[0-9;]*m/g, "");
+                    const match = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{2,5}(?:\/[^\s]*)?/i
+                        .exec(text);
+                    if (!match?.[0]) return;
+                    reportedUrl = match[0];
+                    if (readinessTimer) clearTimeout(readinessTimer);
+                    readinessTimer = setTimeout(() => {
+                        void verifyReadiness();
+                    }, 750);
+                };
+                const verifyReadiness = async (): Promise<void> => {
+                    const candidateUrl = reportedUrl;
+                    if (
+                        settled
+                        || !candidateUrl
+                        || child.exitCode !== null
+                    ) {
+                        return;
+                    }
+                    if (
+                        await probeLocalDevelopmentUrl(candidateUrl)
+                        && child.exitCode === null
+                    ) {
+                        finish(null, candidateUrl);
+                        return;
+                    }
+                    readinessTimer = setTimeout(() => {
+                        void verifyReadiness();
+                    }, 250);
+                };
+                const handleError = (error: Error): void => finish(error);
+                const failedExit = (exitCode: number | null): Error => new Error(
+                    `The '${script}' development script exited before it reported a local URL${
+                        exitCode === null ? "" : ` (exit ${exitCode})`
+                    }.${stderr.trim() ? ` ${stderr.trim().slice(-1_000)}` : ""}`,
+                );
+                const handleClose = (exitCode: number | null): void => {
+                    if (
+                        exitCode === 0
+                        && reportedUrl
+                        && /\bastro\s+dev\b/.test(scriptCommand)
+                    ) {
+                        const candidateUrl = reportedUrl;
+                        readinessTimer = setTimeout(() => {
+                            void probeLocalDevelopmentUrl(candidateUrl).then((ready) => {
+                                finish(ready ? null : failedExit(exitCode), candidateUrl);
+                            });
+                        }, 250);
+                        return;
+                    }
+                    finish(failedExit(exitCode));
+                };
+                const handleAbort = (): void => finish(abortError());
+                timeout = setTimeout(() => {
+                    finish(new Error(
+                        `The '${script}' development script did not report a local URL within ${
+                            DEV_SERVER_START_TIMEOUT_MS / 1_000
+                        } seconds.${stdout.trim() || stderr.trim()
+                            ? ` Last output: ${(stdout || stderr).trim().slice(-1_000)}`
+                            : ""}`,
+                    ));
+                }, DEV_SERVER_START_TIMEOUT_MS);
+                child.stdout?.on("data", detectReadiness);
+                child.stderr?.on("data", detectReadiness);
+                child.once("error", handleError);
+                child.once("close", handleClose);
+                options.signal?.addEventListener("abort", handleAbort, { once: true });
+                detectReadiness(Buffer.from(`${stdout}\n${stderr}`));
+            });
+            server.url = url;
+            if (child.exitCode !== null) {
+                const backgroundServer = await this.existingAstroServer();
+                if (
+                    !backgroundServer?.alive
+                    || backgroundServer.url !== url
+                    || !await probeLocalDevelopmentUrl(url)
+                ) {
+                    throw new Error("Astro reported a background server, but its daemon did not become reachable.");
+                }
+                server.process = null;
+                server.pid = backgroundServer.pid;
+            } else {
+                child.once("close", () => {
+                    if (this.devServer === server) this.devServer = null;
+                });
+            }
+            return JSON.stringify({
+                ok: true,
+                action: "started_dev_server",
+                script,
+                command,
+                cwd: this.projectRoot,
+                pid: server.pid,
+                url,
+                reused: false,
+                managed: true,
+                recoveredStaleRuntimeState,
+            });
+        } catch (error) {
+            if (this.devServer === server) this.devServer = null;
+            terminateProcessTree(child);
+            throw error;
+        }
+    }
+
+    private async projectPackageRunner(): Promise<{ executable: string }> {
+        const candidates = [
+            { lockfile: "bun.lock", executable: "bun" },
+            { lockfile: "bun.lockb", executable: "bun" },
+            { lockfile: "pnpm-lock.yaml", executable: "pnpm" },
+            { lockfile: "yarn.lock", executable: "yarn" },
+            { lockfile: "package-lock.json", executable: "npm" },
+        ];
+        for (const candidate of candidates) {
+            try {
+                const details = await lstat(path.join(this.projectRoot, candidate.lockfile));
+                if (details.isFile() && !details.isSymbolicLink()) {
+                    return { executable: candidate.executable };
+                }
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            }
+        }
+        return { executable: "bun" };
+    }
+
+    private async existingAstroServer(): Promise<{
+        pid: number;
+        url: string;
+        alive: boolean;
+    } | null> {
+        const target = this.resolveRelativePath(".astro/dev.json");
+        try {
+            const content = await this.readBoundedFile(target);
+            const state = JSON.parse(content.toString("utf8")) as {
+                pid?: unknown;
+                url?: unknown;
+            };
+            if (
+                !Number.isSafeInteger(state.pid)
+                || (state.pid as number) <= 0
+                || typeof state.url !== "string"
+                || !isLocalDevelopmentUrl(state.url)
+            ) {
+                return null;
+            }
+            return {
+                pid: state.pid as number,
+                url: state.url,
+                alive: processIsAlive(state.pid as number),
+            };
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+            throw error;
+        }
+    }
+
+    private async removeStaleAstroServerState(expectedPid: number): Promise<void> {
+        const target = this.resolveRelativePath(".astro/dev.json");
+        try {
+            await this.assertNoSymlinkComponents(target.absolutePath);
+            const content = await this.readBoundedFile(target);
+            const state = JSON.parse(content.toString("utf8")) as { pid?: unknown };
+            if (
+                state.pid !== expectedPid
+                || !Number.isSafeInteger(state.pid)
+                || processIsAlive(expectedPid)
+            ) {
+                return;
+            }
+            await rm(target.absolutePath);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+            throw error;
+        }
     }
 }
 

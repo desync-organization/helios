@@ -3,7 +3,11 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { LocalAgentTools, type AgentToolCall } from "../../desktop/agent-tools";
+import {
+    classifyAgentCommandRisk,
+    LocalAgentTools,
+    type AgentToolCall,
+} from "../../desktop/agent-tools";
 import type {
     AgentExecutionGraph,
     AgentTask,
@@ -13,6 +17,7 @@ import type {
 } from "../../desktop/contracts";
 import {
     agentActionResponseFormat,
+    agentToolRequiresApproval,
     criticVerdictResponseFormat,
     decideHermesExecutionStrategy,
     directConversationPrompt,
@@ -31,6 +36,7 @@ import {
     preferredInspectionFile,
     projectMessagesForBudget,
     verificationCommandIssue,
+    verifiedProjectLaunchEvidence,
 } from "../../desktop/local-runtime";
 
 const temporaryPaths: string[] = [];
@@ -162,7 +168,26 @@ describe("rigid agent runtime policy", () => {
             modelId: "hermes-coder-1-5b",
             mode: "build",
             prompt: "Fix the renderer.",
-        })).toBe("direct");
+        })).toBe("planned");
+        expect(decideHermesExecutionStrategy({
+            modelId: "hermes-coder-1-5b",
+            mode: "chat",
+            prompt: "Replace the hero text in src/pages/index.astro.",
+        })).toBe("planned");
+        expect(decideHermesExecutionStrategy({
+            modelId: "hermes-coder-1-5b",
+            mode: "chat",
+            prompt: "Open Safari.",
+        })).toBe("planned");
+    });
+
+    test("treats Full Access confirmation as approval for host commands", () => {
+        const destructive = classifyAgentCommandRisk("rm -rf /tmp/helios-fixture");
+
+        expect(agentToolRequiresApproval("ask", "write_file", null)).toBe(true);
+        expect(agentToolRequiresApproval("project", "run_command", destructive)).toBe(true);
+        expect(agentToolRequiresApproval("full", "run_command", destructive)).toBe(false);
+        expect(agentToolRequiresApproval("full", "write_file", null)).toBe(false);
     });
 
     test("accepts only raw JSON or one complete fenced JSON document", () => {
@@ -204,6 +229,21 @@ describe("rigid agent runtime policy", () => {
             true,
             "Implement task must integrate visible work into an existing application file.",
         )).toEqual(["write_file", "apply_patch"]);
+    });
+
+    test("grants only the managed server tool for a project launch task", () => {
+        const launchTask = task("verify", [
+            "read_file",
+            "start_dev_server",
+            "run_command",
+        ]);
+
+        expect(firstTurnTools(
+            launchTask,
+            "run the website",
+            true,
+            "The project must report a local URL.",
+        )).toEqual(["start_dev_server"]);
     });
 
     test("does not charge approval waits against the execution deadline", () => {
@@ -326,6 +366,37 @@ describe("rigid agent runtime policy", () => {
         expect(parseStrictCriticVerdict("Analysis first.\nVERDICT: PASS")).toBeNull();
         expect(parseStrictCriticVerdict("VERDICT: PASS because it looks good")).toBeNull();
         expect(parseStrictCriticVerdict("VERDICT: PASS\nVERDICT: BLOCKED")).toBeNull();
+    });
+
+    test("accepts only digest-valid local development server evidence", () => {
+        const launch = trace(
+            "start_dev_server",
+            "succeeded",
+            "{\"script\":\"dev\"}",
+            {
+                ok: true,
+                action: "started_dev_server",
+                script: "dev",
+                url: "http://localhost:4321",
+            },
+        );
+        expect(verifiedProjectLaunchEvidence([launch])?.id).toBe(launch.id);
+
+        const tampered = { ...launch, outputDigest: "0".repeat(64) };
+        expect(verifiedProjectLaunchEvidence([tampered])).toBeNull();
+        expect(verifiedProjectLaunchEvidence([
+            trace(
+                "start_dev_server",
+                "succeeded",
+                "{\"script\":\"dev\"}",
+                {
+                    ok: true,
+                    action: "started_dev_server",
+                    script: "dev",
+                    url: "https://example.com:4321",
+                },
+            ),
+        ])).toBeNull();
     });
 
     test("requires real mutations for implementation and commands for verification", () => {
@@ -517,10 +588,19 @@ describe("rigid agent runtime policy", () => {
         });
 
         expect(verificationCommandIssue(command("open"))).toContain("GUI");
+        expect(verificationCommandIssue(command("open -a Safari"), null, true)).toBeNull();
         expect(verificationCommandIssue(command("open public/index.html"))).toContain("GUI");
         expect(verificationCommandIssue(command("vim src/index.ts"))).toContain("non-interactive");
         expect(verificationCommandIssue(command("bun run build"))).toBeNull();
         expect(verificationCommandIssue(command("test -f src/pages/index.astro"))).toBeNull();
+        expect(verificationCommandIssue({
+            id: "call_start",
+            type: "function",
+            function: {
+                name: "start_dev_server",
+                arguments: JSON.stringify({ script: "preview" }),
+            },
+        }, "dev")).toContain("declared 'dev'");
     });
 
     test("rejects placeholder and self-recursive visual writes before approval", () => {
@@ -653,6 +733,22 @@ describe("rigid agent runtime policy", () => {
             "Put a 3D E in this site.",
             patch,
         )).toContain("substantive");
+
+        expect(implementationToolIssue(
+            "Update the existing page.",
+            {
+                id: "call_truncated_sha",
+                type: "function",
+                function: {
+                    name: "write_file",
+                    arguments: JSON.stringify({
+                        path: "src/pages/index.astro",
+                        content: "<main>Updated content with enough detail for the requested page change.</main>",
+                        expectedSha256: "e3b0c44298fc1c149afbf4c899df8b33",
+                    }),
+                },
+            },
+        )).toContain("64-character lowercase digest");
     });
 
     test("bounds model observations and compacts complete turns with exact token counts", async () => {

@@ -135,8 +135,8 @@ function registerIpc(): void {
                     defaultId: 0,
                     cancelId: 0,
                     title: "Enable Full Access?",
-                    message: "Hermes can execute ordinary local work without repeated prompts.",
-                    detail: "Only sensitive actions—destructive changes, privilege escalation, credentials, external publishing, or off-project access—will pause for approval. Full Access resets when Helios restarts.",
+                    message: "Hermes will execute commands as your signed-in computer user without per-command approval.",
+                    detail: "This includes files outside the selected project, your inherited environment and credentials, desktop applications, network access, destructive changes, and external publishing. Operating-system protections still apply. Full Access resets when Helios restarts.",
                     noLink: true,
                 })
                 : { response: 0 };

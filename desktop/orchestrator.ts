@@ -62,6 +62,7 @@ const toolNames = [
     "apply_patch",
     "git_status",
     "git_diff",
+    "start_dev_server",
     "run_command",
 ] as const satisfies readonly AgentToolName[];
 
@@ -97,6 +98,7 @@ export const toolsByTaskKind: Readonly<Record<AgentTaskKind, readonly AgentToolN
         "search_files",
         "git_status",
         "git_diff",
+        "start_dev_server",
         "run_command",
     ] as const),
     review: Object.freeze([
@@ -551,6 +553,7 @@ function modePolicyIssues(
         "create_directory",
         "write_file",
         "apply_patch",
+        "start_dev_server",
         "run_command",
     ]);
     for (const [index, task] of tasks.entries()) {
@@ -569,6 +572,56 @@ function modePolicyIssues(
                 message: `${tool} is not allowed in a read-only security-audit plan.`,
             });
         }
+    }
+    return issues;
+}
+
+function objectivePolicyIssues(
+    tasks: readonly PlannerTask[],
+    objective: string,
+    mode: HermesMode,
+): PlanValidationIssue[] {
+    const launchObjective = isProjectLaunchObjective(objective);
+    const commandObjective = isCommandExecutionObjective(objective);
+    if ((!launchObjective && !commandObjective) || mode === "security_audit") {
+        return [];
+    }
+    const issues: PlanValidationIssue[] = [];
+    for (const [index, task] of tasks.entries()) {
+        if (task.kind !== "implement") continue;
+        issues.push({
+            code: launchObjective
+                ? "launch_implementation_forbidden"
+                : "command_implementation_forbidden",
+            path: `$.tasks[${index}].kind`,
+            message: launchObjective
+                ? "A request to launch the existing project must not create an implementation task."
+                : "A request to execute a command must use a verification task, not invent a project implementation.",
+        });
+    }
+    if (
+        launchObjective
+        && !tasks.some((task) => (
+            task.kind === "verify" && task.tools.includes("start_dev_server")
+        ))
+    ) {
+        issues.push({
+            code: "launch_tool_required",
+            path: "$.tasks",
+            message: "A project-launch plan must include a verification task granted start_dev_server.",
+        });
+    }
+    if (
+        commandObjective
+        && !tasks.some((task) => (
+            task.kind === "verify" && task.tools.includes("run_command")
+        ))
+    ) {
+        issues.push({
+            code: "command_tool_required",
+            path: "$.tasks",
+            message: "A command-execution plan must include a verification task granted run_command.",
+        });
     }
     return issues;
 }
@@ -714,7 +767,10 @@ export function parsePlannerGraph(
     requireContext(context);
     const document = parsePlannerDocument(rawDocument);
     validatePlannerTasks(document.tasks);
-    const policyIssues = modePolicyIssues(document.tasks, context.mode);
+    const policyIssues = [
+        ...modePolicyIssues(document.tasks, context.mode),
+        ...objectivePolicyIssues(document.tasks, context.objective, context.mode),
+    ];
     if (policyIssues.length > 0) throw new PlanValidationError(policyIssues);
     const order = stableTopologicalOrder(document.tasks);
     const taskById = new Map(document.tasks.map((task) => [task.id, task]));
@@ -765,6 +821,32 @@ export function objectiveTaskTitle(objective: string): string {
     const lastSpace = bounded.lastIndexOf(" ");
     const title = `${bounded.slice(0, lastSpace >= 42 ? lastSpace : 69).trimEnd()}…`;
     return title.charAt(0).toUpperCase() + title.slice(1);
+}
+
+export function isProjectLaunchObjective(objective: string): boolean {
+    const normalized = objective.replace(/\s+/g, " ").trim();
+    if (
+        !/\b(?:run|start|serve|launch|preview)\b/i.test(normalized)
+        || !/\b(?:website|site|web\s+app|application|app|frontend|project|dev(?:elopment)?\s+server)\b/i
+            .test(normalized)
+    ) {
+        return false;
+    }
+    return !/\b(?:create|implement|add|fix|change|edit|update|rewrite|replace|delete|remove)\b/i
+        .test(normalized);
+}
+
+export function isCommandExecutionObjective(objective: string): boolean {
+    const normalized = objective.replace(/\s+/g, " ").trim();
+    if (!normalized || isProjectLaunchObjective(normalized)) return false;
+    const beginsWithAction = /^(?:please\s+)?(?:run|execute|open|launch|start|stop|restart|kill|install|uninstall|download|upload|copy|move|rename|delete|remove)\b/i
+        .test(normalized);
+    const namesCommand = /\b(?:run|execute)\s+(?:(?:this|the|a|following)\s+)?(?:shell\s+|terminal\s+)?(?:command|script)\b/i
+        .test(normalized);
+    const includesShellBlock = /```(?:sh|bash|zsh|shell|powershell|cmd)\b/i.test(objective);
+    if (!beginsWithAction && !namesCommand && !includesShellBlock) return false;
+    return !/\b(?:fix|implement|develop|refactor|change|edit|update|rewrite|replace|add)\b/i
+        .test(normalized);
 }
 
 function stagedTaskTitle(stage: string, objectiveTitle: string): string {
@@ -898,9 +980,57 @@ function fallbackTasks(mode: HermesMode, objective: string): PlannerTask[] {
             },
         });
     }
-    if (mode === "security_audit" || mode === "chat") {
+    if (mode === "security_audit") {
         critic.dependsOn = parallelInspections.map((task) => task.id);
         return [manager, ...parallelInspections, critic];
+    }
+    if (isProjectLaunchObjective(objective)) {
+        const launch: PlannerTask = {
+            id: "launch",
+            title: stagedTaskTitle("Launch", taskTitle),
+            purpose: `Start the existing project for "${taskTitle}" with its declared development script.`,
+            kind: "verify",
+            expertRole: "test",
+            modelRole: "coder",
+            dependsOn: parallelInspections.map((task) => task.id),
+            tools: ["read_file", "start_dev_server"],
+            acceptanceCriteria: [
+                "No project file is created or changed.",
+                "A package script declared by the selected project starts and reports a local URL.",
+            ],
+            budget: {
+                maxInputTokens: 4_096,
+                maxOutputTokens: 1_024,
+                maxToolCalls: 4,
+                timeoutMs: 120_000,
+            },
+        };
+        critic.dependsOn = ["launch"];
+        return [manager, ...parallelInspections, launch, critic];
+    }
+    if (isCommandExecutionObjective(objective)) {
+        const command: PlannerTask = {
+            id: "execute",
+            title: stagedTaskTitle("Execute", taskTitle),
+            purpose: `Execute the requested local computer action for "${taskTitle}" and capture its exact result.`,
+            kind: "verify",
+            expertRole: "test",
+            modelRole: "coder",
+            dependsOn: ["manager"],
+            tools: ["run_command"],
+            acceptanceCriteria: [
+                "Hermes executes the requested action instead of only printing instructions.",
+                "The exact command result and exit status are recorded as local evidence.",
+            ],
+            budget: {
+                maxInputTokens: 4_096,
+                maxOutputTokens: 1_024,
+                maxToolCalls: 8,
+                timeoutMs: 300_000,
+            },
+        };
+        critic.dependsOn = ["execute"];
+        return [manager, command, critic];
     }
     const implement: PlannerTask = {
         id: "implement",

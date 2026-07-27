@@ -57,6 +57,7 @@ export type AgentToolName =
     | "apply_patch"
     | "git_status"
     | "git_diff"
+    | "start_dev_server"
     | "run_command";
 
 export type AgentTaskKind =

@@ -5,6 +5,8 @@ import type {
 } from "../../desktop/contracts";
 import {
     createDeterministicFallbackGraph,
+    isCommandExecutionObjective,
+    isProjectLaunchObjective,
     objectiveTaskTitle,
     orchestrationLimits,
     parsePlannerGraph,
@@ -432,6 +434,61 @@ describe("pure local orchestration", () => {
             kind: "inspect",
         });
         expect(security.tasks.some((task) => task.kind === "implement")).toBe(false);
+    });
+
+    test("routes project launch requests through a non-mutating managed server task", () => {
+        const graph = createDeterministicFallbackGraph({
+            ...context,
+            runId: "run_launch",
+            requestId: "request_launch",
+            objective: "run the website",
+        });
+
+        expect(graph.tasks.map((task) => task.id)).toEqual([
+            "manager",
+            "inspect",
+            "launch",
+            "critic",
+        ]);
+        expect(graph.tasks.some((task) => task.kind === "implement")).toBe(false);
+        expect(graph.tasks.find((task) => task.id === "launch")).toMatchObject({
+            kind: "verify",
+            tools: ["read_file", "start_dev_server"],
+        });
+        expect(graph.tasks.flatMap((task) => task.tools)).not.toContain("write_file");
+        expect(graph.tasks.flatMap((task) => task.tools)).not.toContain("apply_patch");
+    });
+
+    test("recognizes launch-only objectives without swallowing implementation requests", () => {
+        expect(isProjectLaunchObjective("run the website")).toBe(true);
+        expect(isProjectLaunchObjective("Please start the local dev server.")).toBe(true);
+        expect(isProjectLaunchObjective("run the tests")).toBe(false);
+        expect(isProjectLaunchObjective("fix and run the website")).toBe(false);
+    });
+
+    test("routes explicit computer actions through the command executor", () => {
+        const graph = createDeterministicFallbackGraph({
+            ...context,
+            runId: "run_command",
+            requestId: "request_command",
+            objective: "execute this shell command: uname -a",
+            mode: "chat",
+        });
+
+        expect(graph.tasks.map((task) => task.id)).toEqual([
+            "manager",
+            "execute",
+            "critic",
+        ]);
+        expect(graph.tasks.find((task) => task.id === "execute")).toMatchObject({
+            kind: "verify",
+            tools: ["run_command"],
+        });
+        expect(graph.tasks.some((task) => task.kind === "implement")).toBe(false);
+        expect(isCommandExecutionObjective("open -a Safari")).toBe(true);
+        expect(isCommandExecutionObjective("run the tests")).toBe(true);
+        expect(isCommandExecutionObjective("fix the bug and run the tests")).toBe(false);
+        expect(isCommandExecutionObjective("replace the hero text")).toBe(false);
     });
 
     test("derives bounded task titles from the actual objective", () => {
