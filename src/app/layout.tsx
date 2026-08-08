@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
+import { MarketplaceNav } from "@/components/marketplace/marketplace-nav";
 import "./globals.css";
 
 const caskaydiaCove = localFont({
@@ -9,8 +10,8 @@ const caskaydiaCove = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "Helios",
-  description: "Autonomous AI Software Company - One Prompt, One Company, One Product",
+  title: "Helios SLM Marketplace",
+  description: "Verified small language models, encrypted for local Helios runtimes.",
 };
 
 export default function RootLayout({
@@ -19,10 +20,9 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
-      <body
-        className={`${caskaydiaCove.variable} font-sans antialiased`}
-      >
+    <html lang="en" className={caskaydiaCove.variable}>
+      <body className="font-sans antialiased">
+        <MarketplaceNav />
         {children}
       </body>
     </html>

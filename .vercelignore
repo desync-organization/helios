@@ -1,0 +1,12 @@
+.git
+.next
+.venv
+node_modules
+models
+outputs
+member 3
+desktop
+dist-electron
+release
+*.log
+.env*
