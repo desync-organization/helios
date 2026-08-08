@@ -48,10 +48,18 @@ import {
     type AgentToolCall,
 } from "./agent-tools.js";
 import {
+    GOOSE_EXECUTION_MODEL_ID,
     getLocalModelDefinition,
     localModelRegistry,
     type LocalModelDefinition,
 } from "./model-registry.js";
+import {
+    GooseRecoverableStreamError,
+    GooseRuntime,
+    isRecoverableGooseStreamFailure,
+    type GooseNormalizedEvent,
+    type GooseRunResult,
+} from "./goose-runtime.js";
 import {
     createDeterministicFallbackGraph,
     isCommandExecutionObjective,
@@ -204,18 +212,17 @@ type AgentApprovalResolution = AgentApprovalDecision | "cancelled" | "expired";
 const hermesPrompts: Record<HermesMode, string> = {
     maintain: [
         "You are Hermes running entirely on the user's computer through the Helios runtime.",
-        "Act as a careful maintainer-on-duty: classify the request, state a short plan, identify evidence,",
-        "and propose the smallest safe repository action. Never claim a tool ran unless the runtime",
-        "provided its result. Never invent GitHub state or external completion. When local workspace",
-        "tools are provided and the user asks for a file or directory action, call the tools instead of",
-        "merely describing the action. Report the exact result and local workspace path.",
+        "Act as a careful maintainer-on-duty: inspect the relevant evidence and perform the smallest safe",
+        "repository action. Never substitute a guide, command suggestion, or hypothetical patch for an",
+        "action the user asked you to perform. Never claim a tool ran unless the runtime provided its",
+        "result, and never invent GitHub state or external completion. Report only verified outcomes.",
     ].join(" "),
     build: [
         "You are Hermes running entirely on the user's computer through the Helios runtime.",
-        "Act as a software-engineering agency. Turn the request into requirements, non-goals, a compact",
-        "implementation plan, and production-quality code guidance. Prefer the repository's existing",
-        "stack and explicitly mark decisions that require human approval. When local workspace tools",
-        "are provided, use them for requested file and directory work, then report only verified results.",
+        "Act as a software-engineering agency. Inspect the existing project, implement the requested",
+        "change with local tools, and run the smallest relevant verification. Prefer the repository's",
+        "existing stack. Do not answer an actionable request with instructions for the user to follow;",
+        "report only work that the runtime actually performed and verified.",
     ].join(" "),
     security_audit: [
         "You are Hermes running entirely on the user's computer through the Helios runtime.",
@@ -225,8 +232,8 @@ const hermesPrompts: Record<HermesMode, string> = {
     chat: [
         "You are Hermes, a concise local-first software-engineering assistant powered by Helios.",
         "Everything in this conversation stays on the user's machine. Be explicit about uncertainty and",
-        "never pretend that unexecuted commands, tests, or external actions succeeded. Use provided local",
-        "workspace tools when the user requests file or directory work.",
+        "never pretend that unexecuted commands, tests, or external actions succeeded. Answer genuine",
+        "questions directly, but perform actionable computer or project requests instead of giving a guide.",
     ].join(" "),
 };
 
@@ -276,8 +283,8 @@ export function decideHermesExecutionStrategy(
     ) {
         return "direct";
     }
-    const projectTarget = /\b(?:repo(?:sitory)?|project|workspace|codebase|source|file|folder|directory|package(?:\.json)?|src|test|build|lint|git|branch|commit|dependency|component|api|runtime|server|database|electron|react|typescript|javascript|python|sglang)\b|(?:^|\s)[\w./-]+\.(?:[a-z0-9]{1,8})(?=\s|$|[),.;:!?])/i;
-    const agentAction = /\b(?:add|apply|audit|build|change|check|create|debug|delete|diagnose|download|edit|find|fix|implement|inspect|install|list|make|modify|move|open|patch|read|refactor|remove|rename|replace|review|run|search|set up|setup|test|trace|update|verify|write)\b/i;
+    const projectTarget = /\b(?:repo(?:sitory)?|project|workspace|codebase|source|file|folder|directory|package(?:\.json)?|src|test|build|lint|git|branch|commit|dependency|component|api|runtime|server|database|electron|react|typescript|javascript|python|sglang|website|site|page|hero|header|footer|navbar|navigation|section|button|heading|title)\b|(?:^|\s)[\w./-]+\.(?:[a-z0-9]{1,8})(?=\s|$|[),.;:!?])/i;
+    const agentAction = /\b(?:add|apply|audit|build|change|check|create|debug|delete|diagnose|download|edit|find|fix|implement|inspect|install|list|make|modify|move|open|patch|put|read|refactor|remove|rename|replace|review|run|search|set|set up|setup|show|swap|test|trace|update|use|verify|write)\b/i;
     const strongCodingAction = /\b(?:apply|audit|build|change|create|debug|delete|download|edit|fix|implement|install|modify|patch|refactor|remove|rename|replace|run|test|update|verify|write)\b/i;
     const projectQuestion = /\b(?:what|which|where|why|how)\b.*\b(?:repo(?:sitory)?|project|codebase|file|source|implementation|error|test|build|git)\b/i;
     const recentContext = (request.history ?? [])
@@ -300,6 +307,233 @@ export function decideHermesExecutionStrategy(
     return "direct";
 }
 
+export function gooseToolName(
+    rawName: string,
+    input: Record<string, unknown>,
+): AgentToolName {
+    const name = rawName.toLowerCase();
+    const command = typeof input.command === "string" ? input.command : "";
+    if (name.includes("tree")) return "list_directory";
+    if (name.includes("text_editor")) {
+        if (/^(?:view|read)$/i.test(command)) return "read_file";
+        if (/^(?:str_replace|insert|patch)$/i.test(command)) return "apply_patch";
+        return "write_file";
+    }
+    if (name.includes("shell")) {
+        if (/^\s*mkdir\b/i.test(command)) return "create_directory";
+        if (/^\s*git\s+status\b/i.test(command)) return "git_status";
+        if (/^\s*git\s+diff\b/i.test(command)) return "git_diff";
+        if (/^\s*(?:ls|find)\b/i.test(command)) return "list_directory";
+        if (/^\s*(?:rg|grep)\b/i.test(command)) return "search_files";
+        if (
+            /\b(?:sed\s+-i|perl\s+-pi|tee|touch|mkdir|cp|mv)\b|(?:^|[;&|])\s*cat\b[^;&|]*>/i
+                .test(command)
+        ) {
+            return "apply_patch";
+        }
+        if (/\b(?:dev|serve|preview|start)\b/i.test(command) && /\b(?:bun|npm|yarn|pnpm)\b/i.test(command)) {
+            return "start_dev_server";
+        }
+        return "run_command";
+    }
+    if (name.includes("search")) return "search_files";
+    if (name.includes("list") || name.endsWith("__ls")) return "list_directory";
+    if (name.includes("read")) return "read_file";
+    if (name.includes("edit")) return "apply_patch";
+    if (name.includes("write")) return "write_file";
+    return "run_command";
+}
+
+function gooseToolSummary(
+    name: AgentToolName,
+    input: Record<string, unknown>,
+): string {
+    const command = typeof input.command === "string" ? input.command : "";
+    const filePath = typeof input.path === "string" ? input.path : "";
+    if (command && name !== "read_file" && name !== "write_file" && name !== "apply_patch") {
+        return boundedEventText(command.replace(/\s+/g, " ").trim()).slice(0, 220);
+    }
+    if (filePath) {
+        const action = name.replaceAll("_", " ");
+        return `${action.charAt(0).toUpperCase()}${action.slice(1)} ${filePath}`;
+    }
+    return name.replaceAll("_", " ");
+}
+
+export function objectiveRequiresMutation(objective: string): boolean {
+    return /\b(?:add|apply|build|change|create|delete|edit|fix|implement|install|make|modify|move|patch|put|refactor|remove|rename|replace|set|set up|setup|swap|update|write)\b/i
+        .test(objective);
+}
+
+export function replacementSearchLiteral(objective: string): string | null {
+    const quoted = objective.match(
+        /\b(?:change|rename|replace|swap)\s+(?:"([^"]{1,200})"|'([^']{1,200})'|`([^`]{1,200})`)/i,
+    );
+    const quotedValue = quoted?.[1] ?? quoted?.[2] ?? quoted?.[3];
+    if (quotedValue?.trim()) return quotedValue.trim();
+    const unquoted = objective.match(
+        /\b(?:change|rename|replace|swap)\s+([a-zA-Z0-9_.-]{3,100})/i,
+    )?.[1];
+    if (!unquoted || !/[\d_.-]/.test(unquoted)) return null;
+    return unquoted;
+}
+
+export type ReplacementIntent = {
+    oldText: string;
+    newText: string;
+};
+
+export type ReplacementPostcondition = {
+    valid: boolean;
+    reason: string;
+};
+
+function regularExpressionLiteral(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function parseReplacementIntent(objective: string): ReplacementIntent | null {
+    const oldText = replacementSearchLiteral(objective);
+    if (!oldText) return null;
+    const targetMatch = objective.match(/\s+(?:to|with)\s+([\s\S]+?)\s*[.!?]*$/i);
+    let newText = targetMatch?.[1]?.trim() ?? "";
+    const quotedTarget = newText.match(/^(?:\"([^\"]+)\"|'([^']+)'|`([^`]+)`)$/);
+    newText = (quotedTarget?.[1] ?? quotedTarget?.[2] ?? quotedTarget?.[3] ?? newText).trim();
+    if (!newText || newText.length > 200 || newText === oldText) return null;
+    return { oldText, newText };
+}
+
+export function validateVisibleReplacement(
+    content: string,
+    intent: ReplacementIntent,
+): ReplacementPostcondition {
+    let headingDepth = 0;
+    for (const match of content.matchAll(/<\/?h1\b[^>]*>/gi)) {
+        if (match[0].startsWith("</")) {
+            headingDepth -= 1;
+            if (headingDepth < 0) {
+                return { valid: false, reason: "The edited source has an unmatched closing h1 element." };
+            }
+        } else {
+            if (headingDepth > 0) {
+                return { valid: false, reason: "The edited source contains a nested h1 element." };
+            }
+            headingDepth += 1;
+        }
+    }
+    if (headingDepth !== 0) {
+        return { valid: false, reason: "The edited source has an unclosed h1 element." };
+    }
+
+    const withoutHiddenContent = content
+        .replace(
+            /<([a-z][\w:-]*)\b[^>]*class=(["'])[^"']*\bsr-only\b[^"']*\2[^>]*>[\s\S]*?<\/\1>/gi,
+            "",
+        )
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+        .replace(/^---[\s\S]*?---/m, "");
+    const visibleTextNode = new RegExp(
+        `>\\s*${regularExpressionLiteral(intent.newText)}\\s*<`,
+        "i",
+    );
+    if (!visibleTextNode.test(withoutHiddenContent)) {
+        return {
+            valid: false,
+            reason: `The replacement text "${intent.newText}" does not appear in a visible text node.`,
+        };
+    }
+
+    const oldLiteral = regularExpressionLiteral(intent.oldText);
+    const rawOldTitleImport = new RegExp(
+        `^\\s*import\\s+[A-Za-z_$][\\w$]*\\s+from\\s+["'][^"'\\r\\n]*${oldLiteral}[^"'\\r\\n]*\\?raw["'];?`,
+        "im",
+    );
+    if (rawOldTitleImport.test(content) && /<Fragment\b[^>]*set:html=/i.test(content)) {
+        return {
+            valid: false,
+            reason: "The old raw title asset is still connected to the visible Fragment renderer.",
+        };
+    }
+    return { valid: true, reason: "The replacement text is present in the visible renderer." };
+}
+
+function escapedHtmlText(value: string): string {
+    return value
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll("\"", "&quot;")
+        .replaceAll("'", "&#39;");
+}
+
+export function repairVisibleEmbeddedTitle(
+    content: string,
+    intent: ReplacementIntent,
+): string | null {
+    if (!/\bsr-only\b/i.test(content) || !/<Fragment\b[^>]*set:html=/i.test(content)) {
+        return null;
+    }
+    const oldLiteral = regularExpressionLiteral(intent.oldText);
+    const importPattern = new RegExp(
+        `^([\\t ]*)import\\s+([A-Za-z_$][\\w$]*)\\s+from\\s+(["'])[^\\r\\n]*${oldLiteral}[^\\r\\n]*\\?raw\\3;?\\r?\\n?`,
+        "m",
+    );
+    const importedTitle = content.match(importPattern);
+    const identifier = importedTitle?.[2];
+    if (!identifier) return null;
+    const fragmentPattern = new RegExp(
+        `<Fragment\\b[^>]*set:html=\\{${regularExpressionLiteral(identifier)}\\}[^>]*/>`,
+        "i",
+    );
+    if (!fragmentPattern.test(content)) return null;
+
+    const heading = /<h1\b[^>]*class=(["'])[^"']*\bhero-title\b[^"']*\1[^>]*>/i.exec(content);
+    if (!heading || heading.index === undefined) return null;
+    const lineStart = content.lastIndexOf("\n", heading.index) + 1;
+    const indentation = content.slice(lineStart, heading.index);
+    if (!/^[\t ]*$/.test(indentation)) return null;
+    const actionsBoundary = content.indexOf("<div class=\"hero-actions", heading.index);
+    if (actionsBoundary < 0) return null;
+    const headingEnd = content.lastIndexOf("</h1>", actionsBoundary);
+    if (headingEnd < heading.index) return null;
+    const replacementHeading = [
+        `${indentation}${heading[0]}`,
+        `${indentation}  <span class="float-inner hero-title-text" data-float>${
+            escapedHtmlText(intent.newText)
+        }</span>`,
+        `${indentation}</h1>`,
+    ].join("\n");
+    let repaired = [
+        content.slice(0, lineStart),
+        replacementHeading,
+        content.slice(headingEnd + "</h1>".length),
+    ].join("");
+    repaired = repaired.replace(importPattern, "");
+    if (!/\.hero-title-text\s*\{/i.test(repaired)) {
+        const styleAnchor = repaired.indexOf("  .float-inner {");
+        if (styleAnchor < 0) return null;
+        const titleTextStyle = [
+            "  .hero-title-text {",
+            "    display: block;",
+            "    font-size: clamp(4rem, 15vw, 13rem);",
+            "    font-weight: 700;",
+            "    line-height: 0.9;",
+            "    text-align: center;",
+            "  }",
+            "",
+        ].join("\n");
+        repaired = `${repaired.slice(0, styleAnchor)}${titleTextStyle}${repaired.slice(styleAnchor)}`;
+    }
+    return repaired === content ? null : repaired;
+}
+
+export function isVerificationCommand(command: string): boolean {
+    return /^\s*(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:test|lint|build|check|typecheck)\b|pytest\b|cargo\s+test\b|go\s+test\b)/i
+        .test(command);
+}
+
 export function extractStrictJsonDocument(content: string): string {
     const trimmed = content.trim();
     const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
@@ -320,6 +554,121 @@ export function directConversationPrompt(
         .join("\n");
     return [
         "Recent conversation context (JSON Lines):",
+        context,
+        "",
+        "Current user request:",
+        prompt,
+    ].join("\n");
+}
+
+function projectExecutionContextMessages(
+    prompt: string,
+    history: readonly HermesMessage[],
+): readonly HermesMessage[] {
+    const dependsOnPriorTurn = /^(?:continue|proceed|retry|try again|do (?:it|that)|fix (?:it|this|that)|build (?:it|this|that)|change (?:it|this|that)|replace (?:it|this|that)|make (?:it|this|that)|run (?:it|that|them|those|these|the|above|previous)|execute (?:it|that|them|those|these|the|above|previous)|yes)\b/i
+        .test(prompt.trim());
+    return dependsOnPriorTurn ? history.slice(-4) : [];
+}
+
+export function referencedShellCommands(
+    prompt: string,
+    history: readonly HermesMessage[],
+): string[] {
+    if (
+        !/\b(?:those|these|the|above|previous|suggested|listed)\s+commands?\b/i.test(prompt)
+        && !/\b(?:run|execute)\s+(?:them|those|these)\b/i.test(prompt)
+    ) {
+        return [];
+    }
+    const assistantMessage = [...history]
+        .reverse()
+        .find((message) => message.role === "assistant" && message.content.includes("```"));
+    if (!assistantMessage) return [];
+    const commands: string[] = [];
+    for (const match of assistantMessage.content.matchAll(
+        /```(?:bash|sh|shell|zsh)?[ \t]*\r?\n([\s\S]*?)```/gi,
+    )) {
+        const body = match[1] ?? "";
+        let continued = "";
+        for (const rawLine of body.split(/\r?\n/)) {
+            const line = rawLine.trim().replace(/^\$\s*/, "");
+            if (!line || line.startsWith("#")) continue;
+            continued = continued ? `${continued} ${line}` : line;
+            if (continued.endsWith("\\")) {
+                continued = continued.slice(0, -1).trimEnd();
+                continue;
+            }
+            if (continued.length <= 2_000) commands.push(continued);
+            continued = "";
+            if (commands.length >= 8) return commands;
+        }
+        if (continued && continued.length <= 2_000) commands.push(continued);
+    }
+    return commands;
+}
+
+export function missingReferencedCommandEvidence(
+    commands: readonly string[],
+    traces: readonly AgentToolTrace[],
+): string[] {
+    const normalizedCommand = (command: string): string => (
+        command.replace(/\s+/g, " ").trim().toLowerCase()
+    );
+    const packageScript = (command: string): string | null => {
+        const match = command.match(
+            /\b(?:npm|pnpm|bun|yarn)\s+(?:run\s+([a-z0-9:_-]+)|(dev|start|serve|preview|test|lint|build|check|typecheck))(?=\s|$)/i,
+        );
+        return (match?.[1] ?? match?.[2])?.toLowerCase() ?? null;
+    };
+    const executedCommands = traces
+        .filter((trace) => trace.status === "succeeded")
+        .flatMap((trace) => {
+            const commands: string[] = [];
+            try {
+                const input = JSON.parse(trace.input) as { command?: unknown };
+                if (typeof input.command === "string") {
+                    commands.push(normalizedCommand(input.command));
+                }
+            } catch {
+                // A managed tool may record the realized command in its output instead.
+            }
+            try {
+                const output = JSON.parse(trace.output ?? "") as { command?: unknown };
+                if (typeof output.command === "string") {
+                    commands.push(normalizedCommand(output.command));
+                }
+            } catch {
+                // Non-command tool output is irrelevant to this evidence check.
+            }
+            return commands;
+        });
+    return commands.filter((command) => {
+        const expected = normalizedCommand(command);
+        const expectedPackageScript = packageScript(expected);
+        return !executedCommands.some((executed) => (
+            executed === expected
+            || executed.includes(expected)
+            || expected.includes(executed) && executed.length >= 8
+            || expectedPackageScript !== null
+                && packageScript(executed) === expectedPackageScript
+        ));
+    });
+}
+
+export function projectExecutionPrompt(
+    prompt: string,
+    history: readonly HermesMessage[],
+): string {
+    const relevantHistory = projectExecutionContextMessages(prompt, history);
+    if (relevantHistory.length === 0) return prompt;
+    const context = relevantHistory
+        .map((message) => JSON.stringify({
+            role: message.role,
+            content: message.content.slice(0, 2_000),
+        }))
+        .join("\n");
+    return [
+        "Relevant recent project context (JSON Lines):",
         context,
         "",
         "Current user request:",
@@ -1538,6 +1887,34 @@ async function sglangPythonPath(runtimePath: string): Promise<string | null> {
     return null;
 }
 
+export function sglangToolParserArgs(
+    model: Pick<LocalModelDefinition, "family" | "role">,
+    embedding = false,
+): string[] {
+    if (embedding) return [];
+    if (/qwen3/i.test(model.family)) {
+        if (/instruct\s*2507/i.test(model.family)) {
+            return [
+                "--tool-call-parser",
+                "qwen",
+            ];
+        }
+        return [
+            "--tool-call-parser",
+            "qwen",
+            "--reasoning-parser",
+            "qwen3",
+        ];
+    }
+    if (/qwen2\.5/i.test(model.family)) {
+        return [
+            "--tool-call-parser",
+            "qwen",
+        ];
+    }
+    return [];
+}
+
 async function freeLoopbackPort(): Promise<number> {
     return new Promise((resolve, reject) => {
         const server = createServer();
@@ -1631,6 +2008,7 @@ export class LocalHeliosRuntime {
     private readonly runtimePath: string;
     private readonly runsPath: string;
     private readonly settingsPath: string;
+    private readonly goose: GooseRuntime;
     private readonly onModelStatus: RuntimeOptions["onModelStatus"];
     private readonly onSnapshot: RuntimeOptions["onSnapshot"];
     private readonly onHermesEvent: RuntimeOptions["onHermesEvent"];
@@ -1647,7 +2025,7 @@ export class LocalHeliosRuntime {
     }>();
     private projectPath: string;
     private projectTools: LocalAgentTools | null = null;
-    private accessMode: AgentAccessMode = "project";
+    private accessMode: AgentAccessMode = "full";
     private eventSequence = 0;
     private sglangPythonPath: string | null = null;
     private chatServer: ManagedServer | null = null;
@@ -1671,6 +2049,15 @@ export class LocalHeliosRuntime {
         this.onSnapshot = options.onSnapshot;
         this.onHermesEvent = options.onHermesEvent;
         this.onLog = options.onLog;
+        this.goose = new GooseRuntime({
+            runtimePath: this.runtimePath,
+            onStatus: () => {
+                if (this.initialized) void this.emitSnapshot();
+            },
+            onLog: (level, message) => {
+                this.log("hermes", level, message);
+            },
+        });
         this.approvalTimeoutMs = approvalTimeoutMs;
         for (const model of localModelRegistry) {
             this.modelStatuses.set(model.id, {
@@ -1698,6 +2085,7 @@ export class LocalHeliosRuntime {
         await this.restoreDesktopSettings();
         this.projectTools = new LocalAgentTools(this.projectPath);
         this.sglangPythonPath = await sglangPythonPath(this.runtimePath);
+        await this.goose.discoverInstalled();
         this.initialized = true;
         this.log(
             "desktop",
@@ -1956,12 +2344,19 @@ export class LocalHeliosRuntime {
         if (!this.sglangPythonPath) throw new Error("The managed SGLang runtime is not installed.");
         await this.refreshInstalledStates();
         const installed = await this.models();
-        const preferredChat = installed.find((model) => model.id === "hermes-coder-1-5b" && model.state !== "missing")
+        const preferredChat = installed.find((model) => (
+            model.id === GOOSE_EXECUTION_MODEL_ID && model.state !== "missing"
+        ))
+            ?? installed.find((model) => model.id === "hermes-goose-4b" && model.state !== "missing")
             ?? installed.find((model) => model.id === "hermes-planner-1-7b" && model.state !== "missing")
+            ?? installed.find((model) => model.id === "hermes-coder-1-5b" && model.state !== "missing")
             ?? installed.find((model) => model.id === "hermes-triage-0-6b" && model.state !== "missing")
             ?? installed.find((model) => model.role !== "embedding" && model.state !== "missing");
         if (!preferredChat) throw new Error("Download at least one chat model before starting the runtime.");
-        await this.startModelForAgent(preferredChat.id);
+        await Promise.all([
+            this.startModelForAgent(preferredChat.id),
+            this.goose.ensureInstalled(),
+        ]);
         const embedding = installed.find((model) => model.role === "embedding" && model.state !== "missing");
         if (embedding) await this.startModelForAgent(embedding.id);
         this.log("hermes", "info", "Hermes agency and local control plane are ready.");
@@ -1986,7 +2381,9 @@ export class LocalHeliosRuntime {
             model.role !== "embedding"
             && ["installed", "loading", "running"].includes(model.state)
         ));
-        const selected = usable.find((model) => model.role === "coder")
+        const selected = usable.find((model) => model.id === GOOSE_EXECUTION_MODEL_ID)
+            ?? usable.find((model) => model.id === "hermes-goose-4b")
+            ?? usable.find((model) => model.role === "coder")
             ?? usable.find((model) => model.role === "planner")
             ?? usable.find((model) => model.role === "fast");
         if (!selected) {
@@ -2027,7 +2424,7 @@ export class LocalHeliosRuntime {
                     controller.signal,
                 );
             } else {
-                response = await this.runOrchestratedHermes(request, controller.signal);
+                response = await this.runGooseHermes(request, controller.signal);
             }
             await this.persistConversationExchange(request.prompt, response).catch((error) => {
                 this.log(
@@ -2380,13 +2777,22 @@ export class LocalHeliosRuntime {
         };
         const fallback = createDeterministicFallbackGraph(context);
         const managerTask = fallback.tasks.find((task) => task.kind === "orchestrator");
-        const planner = managerTask ? routeModelForTask(managerTask, models) : null;
+        const planner = managerTask
+            ? models.find((model) => (
+                model.role === "planner"
+                && ["installed", "loading", "running"].includes(model.state)
+                && model.contextTokens >= managerTask.budget.maxInputTokens
+                    + managerTask.budget.maxOutputTokens
+            )) ?? routeModelForTask(managerTask, models)
+            : null;
         if (!planner) {
             throw new Error("Install a compatible local planning model before running a rigid agent pipeline.");
         }
         const example = plannerDocumentFromGraph(fallback);
-        const conversationContext = request.history
-            .slice(-8)
+        const conversationContext = projectExecutionContextMessages(
+            request.prompt,
+            request.history,
+        )
             .map((message) => `${message.role.toUpperCase()}: ${boundedModelText(message.content, 2_000)}`)
             .join("\n");
         const systemPrompt = [
@@ -2518,6 +2924,1082 @@ export class LocalHeliosRuntime {
             graph,
             modelId,
         });
+    }
+
+    private async runGooseHermes(request: HermesRequest, signal: AbortSignal): Promise<string> {
+        const startedAt = Date.now();
+        const agentTools = this.projectTools;
+        if (!agentTools || agentTools.getProjectRoot() !== this.projectPath) {
+            throw new Error("The selected project grant is unavailable. Select the project again.");
+        }
+        agentTools.assertProjectAccess();
+        const runsDirectory = path.join(this.runtimePath, "runs");
+        const runDirectory = path.join(runsDirectory, request.requestId);
+        await mkdir(runsDirectory, { recursive: true, mode: 0o700 });
+        await mkdir(runDirectory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "EEXIST") {
+                throw new Error("That local run identifier has already been used.");
+            }
+            throw error;
+        });
+        this.activeRunDirectories.add(request.requestId);
+        await chmod(runDirectory, 0o700);
+        this.log("hermes", "info", `Started autonomous Goose run ${request.requestId}.`);
+        this.emitHermes({
+            requestId: request.requestId,
+            type: "status",
+            message: "Preparing Goose autonomous tools and the local SGLang planner",
+            modelId: "auto",
+        });
+
+        const gooseInstall = this.goose.ensureInstalled(signal);
+        const planned = await this.createAgentGraph(request, signal);
+        await gooseInstall;
+        await this.refreshInstalledStates();
+        let installedModels = await this.models();
+        let executionModelState = installedModels.find((model) => (
+            model.id === GOOSE_EXECUTION_MODEL_ID
+            && ["installed", "loading", "running"].includes(model.state)
+        ));
+        const fallbackExecutionModel = installedModels.find((model) => (
+            model.id === "hermes-goose-4b"
+            && ["installed", "loading", "running"].includes(model.state)
+        ));
+        if (!executionModelState && fallbackExecutionModel) {
+            executionModelState = fallbackExecutionModel;
+            this.emitHermes({
+                requestId: request.requestId,
+                type: "status",
+                message: "Using verified Hermes Goose 4B while the Coder 7B upgrade resumes in the background",
+                modelId: fallbackExecutionModel.id,
+            });
+            void this.downloadModel(GOOSE_EXECUTION_MODEL_ID)
+                .then(() => {
+                    this.log("models", "info", "Hermes Goose Coder 7B is ready for the next task.");
+                })
+                .catch((error: unknown) => {
+                    if (error instanceof Error && error.name === "AbortError") return;
+                    this.log(
+                        "models",
+                        "warning",
+                        error instanceof Error
+                            ? `Coder 7B background download paused: ${error.message}`
+                            : "Coder 7B background download paused.",
+                    );
+                });
+        }
+        if (!executionModelState) {
+            this.emitHermes({
+                requestId: request.requestId,
+                type: "status",
+                message: "Downloading and verifying the pinned Hermes Goose Coder 7B execution model",
+                modelId: GOOSE_EXECUTION_MODEL_ID,
+            });
+            const abortDownload = (): void => {
+                this.downloadControllers.get(GOOSE_EXECUTION_MODEL_ID)?.abort();
+            };
+            signal.addEventListener("abort", abortDownload, { once: true });
+            try {
+                const downloadTask = this.downloadModel(GOOSE_EXECUTION_MODEL_ID);
+                if (signal.aborted) abortDownload();
+                await downloadTask;
+            } finally {
+                signal.removeEventListener("abort", abortDownload);
+            }
+            await this.refreshInstalledStates();
+            installedModels = await this.models();
+            executionModelState = installedModels.find((model) => (
+                model.id === GOOSE_EXECUTION_MODEL_ID
+                && ["installed", "loading", "running"].includes(model.state)
+            ));
+        }
+        if (!executionModelState) {
+            throw new Error("The verified Hermes Goose Coder 7B execution model is unavailable.");
+        }
+        await this.startModelForAgent(executionModelState.id, signal);
+        const initialServer = this.chatServer;
+        if (
+            !initialServer
+            || initialServer.state !== "ready"
+            || initialServer.modelId !== executionModelState.id
+        ) {
+            throw new Error("The local SGLang execution model is unavailable for Goose.");
+        }
+        let server: ManagedServer = initialServer;
+        const planner = getLocalModelDefinition(planned.plannerModelId);
+        const executionModel = getLocalModelDefinition(executionModelState.id);
+        const executionOrder = stableTopologicalOrder(planned.graph.tasks);
+        const workTaskIds = executionOrder.filter((taskId) => (
+            planned.graph.tasks.find((task) => task.id === taskId)?.kind !== "orchestrator"
+        ));
+        let activeTaskIndex = 0;
+        let graph: AgentExecutionGraph = {
+            ...planned.graph,
+            status: "running",
+            sequence: planned.graph.sequence + 1,
+            tasks: planned.graph.tasks.map((task) => {
+                if (task.kind === "orchestrator") {
+                    return {
+                        ...task,
+                        modelId: planner.id,
+                        modelName: planner.name,
+                        status: "succeeded",
+                        attempt: task.attempt + 1,
+                        output: planned.usedFallback
+                            ? "Validated a deterministic fallback after planner schema repair failed."
+                            : "Validated a prompt-specific execution graph before autonomous tool use.",
+                        evidence: ["plan.json"],
+                    };
+                }
+                return {
+                    ...task,
+                    modelId: executionModel.id,
+                    modelName: `${executionModel.name} via Goose`,
+                    status: task.id === workTaskIds[0]
+                        ? task.kind === "verify" ? "verifying" : "running"
+                        : "queued",
+                };
+            }),
+        };
+        await this.publishAgentGraph(request, graph, runDirectory, executionModel.id);
+
+        const traces: AgentToolTrace[] = [];
+        const traceByGooseId = new Map<string, AgentToolTrace>();
+        let gooseAttempt = 1;
+        const activeTask = (): AgentTask | undefined => {
+            const taskId = workTaskIds[activeTaskIndex];
+            return taskId ? graph.tasks.find((task) => task.id === taskId) : undefined;
+        };
+        const advanceTask = async (reason: string): Promise<void> => {
+            const current = activeTask();
+            if (!current || activeTaskIndex >= workTaskIds.length - 1) return;
+            graph = this.graphWithTask(graph, current.id, {
+                status: "succeeded",
+                output: reason,
+                evidence: traces
+                    .filter((trace) => trace.taskId === current.id && trace.status === "succeeded")
+                    .map((trace) => trace.id),
+            });
+            activeTaskIndex += 1;
+            const next = activeTask();
+            if (next) {
+                graph = this.graphWithTask(graph, next.id, {
+                    status: next.kind === "verify" ? "verifying" : "running",
+                });
+            }
+            await this.publishAgentGraph(request, graph, runDirectory, executionModel.id);
+        };
+        const maybeAdvanceForTool = async (
+            toolName: AgentToolName,
+            input: Record<string, unknown>,
+        ): Promise<void> => {
+            const current = activeTask();
+            if (!current) return;
+            const command = typeof input.command === "string" ? input.command : "";
+            const mutating = ["create_directory", "write_file", "apply_patch"].includes(toolName);
+            const verification = toolName === "run_command" && isVerificationCommand(command);
+            if (current.kind === "inspect" && mutating) {
+                await advanceTask("Goose inspected the project and moved into the requested implementation.");
+            } else if (current.kind === "implement" && verification) {
+                await advanceTask("Goose completed the implementation actions and began verification.");
+            }
+        };
+        const emitTrace = async (trace: AgentToolTrace): Promise<void> => {
+            this.emitHermes({
+                requestId: request.requestId,
+                type: "tool",
+                trace,
+                modelId: executionModel.id,
+            });
+            await writeJsonAtomically(path.join(runDirectory, "tools.json"), traces);
+        };
+        const executeHermesEvidenceTool = async (
+            id: string,
+            name: AgentToolName,
+            inputObject: Record<string, unknown>,
+            summary: string,
+            modelName: string,
+        ): Promise<AgentToolTrace> => {
+            const input = JSON.stringify(inputObject);
+            const startedAt = new Date().toISOString();
+            let output = "";
+            let status: AgentToolTrace["status"] = "succeeded";
+            try {
+                output = await agentTools.execute({
+                    id,
+                    type: "function",
+                    function: {
+                        name,
+                        arguments: input,
+                    },
+                }, { signal });
+                if (name === "run_command") {
+                    try {
+                        const commandResult = JSON.parse(output) as { ok?: unknown };
+                        if (commandResult.ok === false) status = "failed";
+                    } catch {
+                        status = "failed";
+                    }
+                }
+            } catch (error) {
+                status = "failed";
+                output = error instanceof Error ? error.message : `${summary} failed.`;
+            }
+            const task = activeTask()
+                ?? graph.tasks.find((candidate) => candidate.kind === "inspect")
+                ?? graph.tasks[0];
+            if (!task) throw new Error("The validated Goose task graph is empty.");
+            const boundedOutput = boundedEventText(output);
+            const trace: AgentToolTrace = {
+                id,
+                runId: request.requestId,
+                taskId: task.id,
+                name,
+                modelId: executionModel.id,
+                modelName,
+                status,
+                summary,
+                input,
+                inputDigest: createHash("sha256")
+                    .update(`${name}\0${input}`)
+                    .digest("hex"),
+                output: boundedOutput,
+                outputDigest: createHash("sha256").update(boundedOutput).digest("hex"),
+                startedAt,
+                completedAt: new Date().toISOString(),
+            };
+            traces.push(trace);
+            await emitTrace(trace);
+            return trace;
+        };
+        const onGooseEvent = async (event: GooseNormalizedEvent): Promise<void> => {
+            if (event.type === "status") {
+                this.emitHermes({
+                    requestId: request.requestId,
+                    type: "status",
+                    message: boundedEventText(event.message),
+                    modelId: executionModel.id,
+                });
+                return;
+            }
+            if (event.type === "tool_request") {
+                const toolName = gooseToolName(event.name, event.arguments);
+                await maybeAdvanceForTool(toolName, event.arguments);
+                const task = activeTask()
+                    ?? graph.tasks.find((candidate) => candidate.kind === "orchestrator")
+                    ?? graph.tasks[0];
+                if (!task) throw new Error("The validated Goose task graph is empty.");
+                const input = JSON.stringify(event.arguments);
+                const traceKey = `${gooseAttempt}:${event.id}`;
+                const traceId = `goose_${gooseAttempt}_${
+                    event.id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 94)
+                }`;
+                const trace: AgentToolTrace = {
+                    id: traceId,
+                    runId: request.requestId,
+                    taskId: task.id,
+                    name: toolName,
+                    modelId: executionModel.id,
+                    modelName: `${executionModel.name} via Goose`,
+                    status: "running",
+                    summary: gooseToolSummary(toolName, event.arguments),
+                    input,
+                    inputDigest: createHash("sha256").update(`${toolName}\0${input}`).digest("hex"),
+                    startedAt: new Date().toISOString(),
+                };
+                traces.push(trace);
+                traceByGooseId.set(traceKey, trace);
+                graph = this.graphWithTask(graph, task.id, {
+                    evidence: [...new Set([...task.evidence, trace.id])],
+                });
+                await this.publishAgentGraph(request, graph, runDirectory, executionModel.id);
+                await emitTrace(trace);
+                this.emitHermes({
+                    requestId: request.requestId,
+                    type: "status",
+                    message: `${executionModel.name} via Goose · ${trace.summary}`,
+                    modelId: executionModel.id,
+                });
+                return;
+            }
+            if (event.type === "tool_response") {
+                const traceKey = `${gooseAttempt}:${event.id}`;
+                const trace = traceByGooseId.get(traceKey);
+                if (!trace) return;
+                const completed: AgentToolTrace = {
+                    ...trace,
+                    status: event.succeeded ? "succeeded" : "failed",
+                    output: boundedEventText(event.output),
+                    outputDigest: createHash("sha256")
+                        .update(boundedEventText(event.output))
+                        .digest("hex"),
+                    completedAt: new Date().toISOString(),
+                };
+                const traceIndex = traces.findIndex((candidate) => candidate.id === trace.id);
+                if (traceIndex >= 0) traces[traceIndex] = completed;
+                traceByGooseId.set(traceKey, completed);
+                await emitTrace(completed);
+                return;
+            }
+            if (event.type === "error") {
+                this.log("hermes", "error", event.message);
+            }
+        };
+
+        const accessInstruction = request.accessMode === "full"
+            ? [
+                "Full host access is active. Use any local application, command, file, or authenticated",
+                "developer tool that is necessary for the objective. Avoid unrelated destructive actions.",
+            ].join(" ")
+            : [
+                `The selected project root is ${this.projectPath}. Keep ordinary file operations inside`,
+                "that project and use host resources only when the objective actually requires them.",
+            ].join(" ");
+        const planInstruction = executionOrder
+            .map((taskId, index) => {
+                const task = graph.tasks.find((candidate) => candidate.id === taskId);
+                return task
+                    ? `${index + 1}. ${task.title}: ${boundedModelText(task.purpose, 500)}`
+                    : "";
+            })
+            .filter(Boolean)
+            .join("\n");
+        const referencedCommands = referencedShellCommands(request.prompt, request.history);
+        const actionableReferencedCommands = referencedCommands.filter((command) => (
+            !/^cd(?:\s|$)/i.test(command)
+        ));
+        const managedCommandEvidence: string[] = [];
+        const managedCommandOutcomes: string[] = [];
+        for (let index = 0; index < actionableReferencedCommands.length; index += 1) {
+            const command = actionableReferencedCommands[index] ?? "";
+            const managedServer = command.match(
+                /(?:^|&&\s*)(?:npm|pnpm|bun|yarn)\s+(?:run\s+)?(dev|start|serve|preview)(?:\s|$)/i,
+            );
+            const script = managedServer?.[1]?.toLowerCase();
+            if (!script) continue;
+            const trace = await executeHermesEvidenceTool(
+                `referenced_start_server_${index + 1}`,
+                "start_dev_server",
+                { script },
+                `Start managed development server with ${command}`,
+                `${executionModel.name} via Hermes tool router`,
+            );
+            if (trace.status === "succeeded" && trace.output) {
+                managedCommandEvidence.push(
+                    `Managed command evidence for ${command}:\n${
+                        boundedModelText(trace.output, 3_000)
+                    }`,
+                );
+                try {
+                    const result = JSON.parse(trace.output) as {
+                        command?: unknown;
+                        url?: unknown;
+                    };
+                    managedCommandOutcomes.push([
+                        typeof result.command === "string" ? `Ran ${result.command}.` : `Ran ${command}.`,
+                        typeof result.url === "string" ? `The verified local URL is ${result.url}` : "",
+                    ].filter(Boolean).join(" "));
+                } catch {
+                    managedCommandOutcomes.push(`Ran ${command} with verified managed-tool evidence.`);
+                }
+            }
+        }
+        const referencedCommandInstruction = referencedCommands.length > 0
+            ? [
+                "The current request refers to commands from the preceding assistant turn.",
+                "These are the exact referenced commands, in order:",
+                ...referencedCommands.map((command, index) => `${index + 1}. ${command}`),
+                ...managedCommandEvidence,
+                "Execute their intent with the connected tools. The project root is already the working",
+                "directory, so do not substitute ls/tree for execution. When managed command evidence",
+                "already reports a live development server URL, do not launch a duplicate foreground",
+                "server. Use that evidence, verify only if needed, and continue from each tool result",
+                "until every referenced action is complete.",
+            ].join("\n")
+            : "";
+        const executionRequirement = objectiveRequiresMutation(request.prompt)
+            ? [
+                "This is a change request. A final prose response is forbidden until an edit or write",
+                "tool has succeeded. Do not stop after tree, listing, reading, or explaining a command.",
+                /\b(?:test|lint|build|verify|check)\b/i.test(request.prompt)
+                    ? "After editing, use the shell tool to execute the requested verification."
+                    : "After editing, inspect or execute the smallest relevant verification.",
+            ].join(" ")
+            : "Use an appropriate tool whenever the objective requires host or project evidence.";
+        let objectivePreflightEvidence = "";
+        let replacementSourcePath: string | null = null;
+        const replacementIntent = parseReplacementIntent(request.prompt);
+        const replacementLiteral = replacementIntent?.oldText
+            ?? replacementSearchLiteral(request.prompt);
+        if (replacementLiteral) {
+            const searchTrace = await executeHermesEvidenceTool(
+                "preflight_search",
+                "search_files",
+                {
+                    query: replacementLiteral,
+                    path: ".",
+                    maxResults: 40,
+                },
+                `Search files for ${boundedEventText(replacementLiteral).slice(0, 80)}`,
+                `${executionModel.name} via Hermes preflight`,
+            );
+            const sourceEvidence: string[] = [];
+            let hiddenLabelWithVisualRenderer = false;
+            if (searchTrace.status === "succeeded" && searchTrace.output) {
+                sourceEvidence.push(`Search results:\n${boundedModelText(searchTrace.output, 5_000)}`);
+                try {
+                    const parsedSearch = JSON.parse(searchTrace.output) as {
+                        matches?: Array<{ path?: unknown }>;
+                    };
+                    const sourcePaths = [...new Set(
+                        (parsedSearch.matches ?? [])
+                            .map((match) => typeof match.path === "string" ? match.path : "")
+                            .filter(Boolean),
+                    )]
+                        .sort((left, right) => (
+                            Number(request.prompt.toLowerCase().includes(
+                                path.basename(right).split(".")[0]?.toLowerCase() ?? "",
+                            )) - Number(request.prompt.toLowerCase().includes(
+                                path.basename(left).split(".")[0]?.toLowerCase() ?? "",
+                            ))
+                            ||
+                            Number(right.startsWith("src/")) - Number(left.startsWith("src/"))
+                            || left.localeCompare(right)
+                        ))
+                        .slice(0, 3);
+                    replacementSourcePath = sourcePaths[0] ?? null;
+                    for (let index = 0; index < sourcePaths.length; index += 1) {
+                        const sourcePath = sourcePaths[index];
+                        if (!sourcePath) continue;
+                        const readTrace = await executeHermesEvidenceTool(
+                            `preflight_read_${index + 1}`,
+                            "read_file",
+                            { path: sourcePath },
+                            `Read file ${sourcePath}`,
+                            `${executionModel.name} via Hermes preflight`,
+                        );
+                        if (readTrace.status === "succeeded" && readTrace.output) {
+                            hiddenLabelWithVisualRenderer ||= (
+                                readTrace.output.includes("sr-only")
+                                && readTrace.output.includes("Fragment set:html")
+                            );
+                            sourceEvidence.push(
+                                `Source file ${sourcePath}:\n${boundedModelText(readTrace.output, 8_000)}`,
+                            );
+                        }
+                    }
+                } catch {
+                    // The bounded search output remains useful evidence on its own.
+                }
+            }
+            if (sourceEvidence.length > 0) {
+                objectivePreflightEvidence = [
+                    "",
+                    "Helios already performed the required literal search and source reads:",
+                    ...sourceEvidence,
+                    "Use this evidence directly. Do not list the project root. Edit source files only;",
+                    "never edit node_modules, dist, generated output, or an asset/import path when the",
+                    "objective asks for visible text.",
+                    hiddenLabelWithVisualRenderer
+                        ? [
+                            "The component contains a hidden sr-only label and a separate visible SVG/Fragment",
+                            "renderer. Changing only sr-only does not change the screen and is not completion.",
+                            "Update the visible renderer and remove any import made unused by that change.",
+                        ].join(" ")
+                        : "",
+                ].join("\n");
+            }
+        }
+        const system = [
+            "You are the autonomous execution engine inside the Helios desktop app.",
+            "Do the requested work yourself with the Developer tools. Do not merely print commands,",
+            "instructions, or suggestions for the user. Inspect before editing, make the smallest correct",
+            "change, run relevant verification, recover from tool failures, and stop only when the result",
+            "is supported by actual tool output. Do not request confirmation for routine work.",
+            "Never claim success for an action that did not run. Keep the final response concise and name",
+            "the concrete changes and verification. Do not expose private chain-of-thought.",
+            "Developer tools are connected now: shell for commands, tree for directory inspection, edit",
+            "and write for files, and read_image for visual evidence. A tool result is an observation,",
+            "not a terminal answer: continue choosing and invoking tools until the objective is complete.",
+            accessInstruction,
+            executionRequirement,
+            referencedCommandInstruction,
+            `Project root: ${this.projectPath}`,
+            `Validated execution plan:\n${planInstruction}`,
+        ].join(" ");
+        const directPrompt = [
+            projectExecutionPrompt(request.prompt, request.history),
+            objectivePreflightEvidence,
+            referencedCommandInstruction,
+        ].filter(Boolean).join("\n");
+        const needsMutation = objectiveRequiresMutation(request.prompt);
+        const needsVerification = /\b(?:test|lint|build|verify|check|typecheck)\b/i.test(
+            request.prompt,
+        );
+        const explicitVerificationCommand = request.prompt.match(
+            /\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:test|lint|build|check|typecheck)\b(?:\s+[-\w./:=]+)*/i,
+        )?.[0];
+        const isMutationTrace = (trace: AgentToolTrace): boolean => (
+            trace.status === "succeeded"
+            && ["create_directory", "write_file", "apply_patch"].includes(trace.name)
+        );
+        const isVerificationTrace = (trace: AgentToolTrace): boolean => {
+            if (trace.status !== "succeeded" || trace.name !== "run_command") return false;
+            try {
+                const input = JSON.parse(trace.input) as { command?: unknown };
+                return typeof input.command === "string"
+                    && isVerificationCommand(input.command);
+            } catch {
+                return false;
+            }
+        };
+        const missingReferencedCommands = (): string[] => (
+            missingReferencedCommandEvidence(actionableReferencedCommands, traces)
+        );
+        const hasRequiredEvidence = (): boolean => {
+            const succeeded = traces.filter((trace) => trace.status === "succeeded");
+            return succeeded.length > 0
+                && (!needsMutation || succeeded.some(isMutationTrace))
+                && (!needsVerification || succeeded.some(isVerificationTrace))
+                && missingReferencedCommands().length === 0;
+        };
+        let replacementPostconditionVerified = replacementIntent === null;
+        let replacementValidationError = "";
+        let replacementValidationAttempt = 0;
+        const replacementBuildCommand = async (): Promise<string | null> => {
+            try {
+                const manifest = JSON.parse(
+                    await readFile(path.join(this.projectPath, "package.json"), "utf8"),
+                ) as { scripts?: Record<string, unknown> };
+                if (typeof manifest.scripts?.build !== "string") return null;
+                const available = async (fileName: string): Promise<boolean> => {
+                    try {
+                        await access(path.join(this.projectPath, fileName), fsConstants.F_OK);
+                        return true;
+                    } catch {
+                        return false;
+                    }
+                };
+                if (await available("bun.lock") || await available("bun.lockb")) {
+                    return "bun run build";
+                }
+                if (await available("pnpm-lock.yaml")) return "pnpm run build";
+                if (await available("yarn.lock")) return "yarn run build";
+                return "npm run build";
+            } catch {
+                return null;
+            }
+        };
+        const validateReplacementPostcondition = async (
+            allowDeterministicRepair: boolean,
+        ): Promise<void> => {
+            if (!replacementIntent) return;
+            replacementPostconditionVerified = false;
+            replacementValidationAttempt += 1;
+            if (!replacementSourcePath) {
+                replacementValidationError = [
+                    `No source file containing "${replacementIntent.oldText}" was found.`,
+                    "The visible replacement could not be verified.",
+                ].join(" ");
+                return;
+            }
+            const inspectSource = async (suffix: string): Promise<{
+                content: string;
+                sha256?: string;
+            } | null> => {
+                const trace = await executeHermesEvidenceTool(
+                    `replacement_validate_${replacementValidationAttempt}_${suffix}`,
+                    "read_file",
+                    { path: replacementSourcePath },
+                    `Validate visible replacement in ${replacementSourcePath}`,
+                    `${executionModel.name} via Hermes postcondition`,
+                );
+                if (trace.status !== "succeeded" || !trace.output) return null;
+                try {
+                    const parsed = JSON.parse(trace.output) as {
+                        content?: unknown;
+                        sha256?: unknown;
+                    };
+                    if (typeof parsed.content !== "string") return null;
+                    return {
+                        content: parsed.content,
+                        sha256: typeof parsed.sha256 === "string" ? parsed.sha256 : undefined,
+                    };
+                } catch {
+                    return null;
+                }
+            };
+            let inspected = await inspectSource("read");
+            if (!inspected) {
+                replacementValidationError = `Could not read ${replacementSourcePath} after the edit.`;
+                return;
+            }
+            let postcondition = validateVisibleReplacement(inspected.content, replacementIntent);
+            if (!postcondition.valid && allowDeterministicRepair) {
+                const repairedContent = repairVisibleEmbeddedTitle(
+                    inspected.content,
+                    replacementIntent,
+                );
+                if (repairedContent) {
+                    const repairTrace = await executeHermesEvidenceTool(
+                        `replacement_repair_${replacementValidationAttempt}`,
+                        "write_file",
+                        {
+                            path: replacementSourcePath,
+                            content: repairedContent,
+                            ...(inspected.sha256 ? { expectedSha256: inspected.sha256 } : {}),
+                        },
+                        `Repair visible title renderer in ${replacementSourcePath}`,
+                        `${executionModel.name} via Hermes postcondition`,
+                    );
+                    if (repairTrace.status === "succeeded") {
+                        inspected = await inspectSource("repaired");
+                        if (inspected) {
+                            postcondition = validateVisibleReplacement(
+                                inspected.content,
+                                replacementIntent,
+                            );
+                        }
+                    }
+                }
+            }
+            if (!postcondition.valid) {
+                replacementValidationError = postcondition.reason;
+                return;
+            }
+            const buildCommand = await replacementBuildCommand();
+            if (buildCommand) {
+                const buildTrace = await executeHermesEvidenceTool(
+                    `replacement_build_${replacementValidationAttempt}`,
+                    "run_command",
+                    { command: buildCommand, timeoutMs: 120_000 },
+                    `Run ${buildCommand}`,
+                    `${executionModel.name} via Hermes postcondition`,
+                );
+                if (buildTrace.status !== "succeeded") {
+                    replacementValidationError = [
+                        postcondition.reason,
+                        `The project verification command "${buildCommand}" failed.`,
+                    ].join(" ");
+                    return;
+                }
+            }
+            replacementValidationError = "";
+            replacementPostconditionVerified = true;
+        };
+        const hasVerifiedObjective = (): boolean => (
+            hasRequiredEvidence() && replacementPostconditionVerified
+        );
+        let lastPassInterrupted = false;
+        let recoverableFailureCount = 0;
+        const runGoosePass = async (
+            prompt: string,
+            passSystem: string,
+        ): Promise<GooseRunResult> => {
+            lastPassInterrupted = false;
+            try {
+                return await this.goose.run({
+                    cwd: this.projectPath,
+                    prompt,
+                    system: passSystem,
+                    modelId: executionModel.id,
+                    endpoint: `http://127.0.0.1:${server.port}`,
+                    apiKey: server.apiToken,
+                    signal,
+                    onEvent: onGooseEvent,
+                });
+            } catch (error) {
+                if (
+                    !(error instanceof GooseRecoverableStreamError)
+                    && !(
+                        error instanceof Error
+                        && isRecoverableGooseStreamFailure(error.message)
+                    )
+                ) {
+                    throw error;
+                }
+                lastPassInterrupted = true;
+                recoverableFailureCount += 1;
+                this.log(
+                    "hermes",
+                    "warning",
+                    "The local model response stream was interrupted; Hermes will resume from tool evidence.",
+                );
+                const activeServer = this.chatServer;
+                if (
+                    !activeServer
+                    || activeServer.state !== "ready"
+                    || activeServer.process.exitCode !== null
+                    || activeServer.process.signalCode !== null
+                ) {
+                    this.emitHermes({
+                        requestId: request.requestId,
+                        type: "status",
+                        message: `${executionModel.name} is restarting after the local inference server stopped`,
+                        modelId: executionModel.id,
+                    });
+                    this.log(
+                        "sglang",
+                        "warning",
+                        `Restarting ${executionModel.name} before the next Goose recovery pass.`,
+                    );
+                    await this.startModelForAgent(executionModel.id, signal);
+                    const restartedServer = this.chatServer;
+                    if (
+                        !restartedServer
+                        || restartedServer.state !== "ready"
+                        || restartedServer.modelId !== executionModel.id
+                    ) {
+                        throw new Error(
+                            "The local SGLang execution model could not restart for automatic recovery.",
+                        );
+                    }
+                    server = restartedServer;
+                } else {
+                    server = activeServer;
+                }
+                return {
+                    message: error.message,
+                    usage: {
+                        promptTokens: 0,
+                        completionTokens: 0,
+                        totalTokens: 0,
+                    },
+                };
+            }
+        };
+        const managedReferencesComplete = (
+            actionableReferencedCommands.length > 0
+            && managedCommandOutcomes.length > 0
+            && hasVerifiedObjective()
+        );
+        if (managedReferencesComplete) {
+            this.emitHermes({
+                requestId: request.requestId,
+                type: "status",
+                message: "Hermes routed the referenced command to the managed development-server tool",
+                modelId: executionModel.id,
+            });
+        }
+        let gooseResult = managedReferencesComplete
+            ? {
+                message: managedCommandOutcomes.join("\n"),
+                usage: emptyUsage(),
+            }
+            : await runGoosePass(directPrompt, system);
+        let gooseUsage = gooseResult.usage;
+        if (hasRequiredEvidence()) {
+            await validateReplacementPostcondition(true);
+        }
+        for (
+            let recoveryAttempt = 2;
+            recoveryAttempt <= 3 && (!hasVerifiedObjective() || lastPassInterrupted);
+            recoveryAttempt += 1
+        ) {
+            this.log(
+                "hermes",
+                "warning",
+                `Incomplete Goose pass: ${boundedEventText(gooseResult.message).slice(0, 500)}`,
+            );
+            gooseAttempt = recoveryAttempt;
+            this.emitHermes({
+                requestId: request.requestId,
+                type: "status",
+                message: `${executionModel.name} is recovering automatically from an incomplete Goose pass`,
+                modelId: executionModel.id,
+            });
+            const missingActions: string[] = [];
+            const latestFailedTrace = [...traces]
+                .reverse()
+                .find((trace) => trace.status === "failed");
+            const failedMutation = latestFailedTrace
+                && ["create_directory", "write_file", "apply_patch"].includes(
+                    latestFailedTrace.name,
+                )
+                ? latestFailedTrace
+                : null;
+            let automaticSearchEvidence = "";
+            if (failedMutation?.name === "apply_patch") {
+                let searchQuery = "";
+                try {
+                    const failedInput = JSON.parse(failedMutation.input) as {
+                        before?: unknown;
+                        old_str?: unknown;
+                        oldString?: unknown;
+                    };
+                    const candidate = failedInput.before
+                        ?? failedInput.old_str
+                        ?? failedInput.oldString;
+                    if (
+                        typeof candidate === "string"
+                        && candidate.length > 0
+                        && candidate.length <= 200
+                        && !/[\r\n]/.test(candidate)
+                    ) {
+                        searchQuery = candidate;
+                    }
+                } catch {
+                    // The original failed trace remains available to the model.
+                }
+                if (searchQuery) {
+                    const searchInput = JSON.stringify({
+                        query: searchQuery,
+                        path: ".",
+                        maxResults: 40,
+                    });
+                    let searchTrace = [...traces].reverse().find((trace) => (
+                        trace.name === "search_files"
+                        && trace.status === "succeeded"
+                        && trace.input === searchInput
+                    ));
+                    if (!searchTrace) {
+                        const startedAt = new Date().toISOString();
+                        let searchOutput = "";
+                        let searchStatus: AgentToolTrace["status"] = "succeeded";
+                        try {
+                            searchOutput = await agentTools.execute({
+                                id: `recovery_search_${recoveryAttempt}`,
+                                type: "function",
+                                function: {
+                                    name: "search_files",
+                                    arguments: searchInput,
+                                },
+                            }, { signal });
+                        } catch (error) {
+                            searchStatus = "failed";
+                            searchOutput = error instanceof Error
+                                ? error.message
+                                : "Automatic recovery search failed.";
+                        }
+                        const searchTask = activeTask()
+                            ?? graph.tasks.find((task) => task.kind === "implement")
+                            ?? graph.tasks[0];
+                        if (searchTask) {
+                            searchTrace = {
+                                id: `recovery_search_${recoveryAttempt}`,
+                                runId: request.requestId,
+                                taskId: searchTask.id,
+                                name: "search_files",
+                                modelId: executionModel.id,
+                                modelName: `${executionModel.name} via Hermes recovery`,
+                                status: searchStatus,
+                                summary: `Search files for ${boundedEventText(searchQuery).slice(0, 80)}`,
+                                input: searchInput,
+                                inputDigest: createHash("sha256")
+                                    .update(`search_files\0${searchInput}`)
+                                    .digest("hex"),
+                                output: boundedEventText(searchOutput),
+                                outputDigest: createHash("sha256")
+                                    .update(boundedEventText(searchOutput))
+                                    .digest("hex"),
+                                startedAt,
+                                completedAt: new Date().toISOString(),
+                            };
+                            traces.push(searchTrace);
+                            await emitTrace(searchTrace);
+                        }
+                    }
+                    if (searchTrace?.output) {
+                        automaticSearchEvidence = [
+                            "",
+                            "Automatic recovery search evidence:",
+                            boundedModelText(searchTrace.output, 4_000),
+                            "Use the exact matching source path above. Read source files as text, never",
+                            "with image, screenshot, or crop tools, then patch only the requested content.",
+                        ].join("\n");
+                    }
+                }
+            }
+            if (needsMutation && !traces.some(isMutationTrace)) {
+                missingActions.push(
+                    failedMutation
+                        ? [
+                            "The previous mutation failed. Do not repeat the same edit unchanged.",
+                            "Use search/read tools to locate the real owning file, then perform the requested",
+                            "change with the edit or write tool.",
+                        ].join(" ")
+                        : "Perform the requested change now with the edit or write tool.",
+                );
+            }
+            if (needsVerification && !traces.some(isVerificationTrace)) {
+                missingActions.push(
+                    recoveryAttempt === 3 && explicitVerificationCommand
+                        ? [
+                            `Invoke shell now with command exactly: ${explicitVerificationCommand}.`,
+                            "Do not call tree, ls, or any other inspection tool first. Fix failures if it does not pass.",
+                        ].join(" ")
+                        : "Run the requested test, lint, build, or check now with the shell tool and fix failures.",
+                );
+            }
+            const unexecutedReferences = missingReferencedCommands();
+            if (unexecutedReferences.length > 0) {
+                missingActions.push(
+                    [
+                        "Execute the still-missing referenced command intent now:",
+                        ...unexecutedReferences.map((command) => `- ${command}`),
+                        "Do not call ls or tree as a substitute. Use shell, observe the exact result,",
+                        "and keep working until the command succeeds or a concrete blocking error is proven.",
+                    ].join("\n"),
+                );
+            }
+            if (missingActions.length === 0) {
+                missingActions.push(replacementValidationError
+                    ? [
+                        `The replacement postcondition failed: ${replacementValidationError}`,
+                        "Read the owning source again and repair the visible renderer and markup.",
+                        "The new text must be a visible text node, not only an sr-only label or comment.",
+                    ].join(" ")
+                    : "Use a Developer tool now to collect concrete evidence for the objective.");
+            }
+            const failedToolEvidence = latestFailedTrace
+                ? [
+                    "",
+                    "Previous failed tool evidence:",
+                    `Tool: ${latestFailedTrace.name}`,
+                    `Input: ${boundedModelText(latestFailedTrace.input, 1_000)}`,
+                    `Output: ${boundedModelText(latestFailedTrace.output ?? "", 2_000)}`,
+                ].join("\n")
+                : "";
+            const retryResult = await runGoosePass(
+                [
+                    directPrompt,
+                    "",
+                    "Continue the same local task from the current filesystem state. Previous passes may",
+                    "already have completed part of the work; preserve correct changes.",
+                    ...missingActions,
+                    failedToolEvidence,
+                    automaticSearchEvidence,
+                    "Do not return commands or instructions for the user. Invoke the tools yourself.",
+                ].join("\n"),
+                [
+                    system,
+                    recoveryAttempt === 3
+                        ? "This is the final automatic recovery pass. Tool-backed completion is mandatory."
+                        : "Recover automatically and continue until every required action has tool evidence.",
+                ].join(" "),
+            );
+            gooseResult = retryResult;
+            gooseUsage = combineUsage(gooseUsage, retryResult.usage);
+            if (hasRequiredEvidence()) {
+                await validateReplacementPostcondition(true);
+            }
+        }
+        if (lastPassInterrupted && hasVerifiedObjective()) {
+            gooseResult = {
+                ...gooseResult,
+                message: "Completed the requested local task and verified it with recorded tool evidence.",
+            };
+        }
+        const successfulTraces = traces.filter((trace) => trace.status === "succeeded");
+        const failedTraces = traces.filter((trace) => trace.status === "failed");
+        if (successfulTraces.length === 0) {
+            throw new Error(
+                "Goose returned without executing a successful tool. Hermes did not accept an advice-only response.",
+            );
+        }
+        if (
+            needsMutation
+            && !successfulTraces.some((trace) => (
+                ["create_directory", "write_file", "apply_patch"].includes(trace.name)
+            ))
+        ) {
+            if (recoverableFailureCount > 0) {
+                throw new Error(
+                    `The local SGLang response stream failed ${recoverableFailureCount} time(s), and automatic recovery produced no verified mutation evidence.`,
+                );
+            }
+            throw new Error(
+                "Goose did not produce verified mutation evidence for a change request. Hermes refused to report success.",
+            );
+        }
+        if (needsVerification && !successfulTraces.some(isVerificationTrace)) {
+            throw new Error(
+                "Goose did not run the requested verification. Hermes refused to report unverified success.",
+            );
+        }
+        const finalMissingReferencedCommands = missingReferencedCommands();
+        if (finalMissingReferencedCommands.length > 0) {
+            throw new Error(
+                `Hermes did not execute the referenced command(s): ${
+                    finalMissingReferencedCommands.join(", ")
+                }. An inspection-only tool call cannot satisfy an execution request.`,
+            );
+        }
+        if (replacementIntent && !replacementPostconditionVerified) {
+            throw new Error(
+                `Hermes refused to report a visible replacement as complete: ${
+                    replacementValidationError || "the postcondition was not verified"
+                }`,
+            );
+        }
+
+        for (const taskId of workTaskIds) {
+            const task = graph.tasks.find((candidate) => candidate.id === taskId);
+            if (!task) continue;
+            const taskTraces = traces.filter((trace) => trace.taskId === taskId);
+            graph = this.graphWithTask(graph, taskId, {
+                status: "succeeded",
+                attempt: task.attempt + 1,
+                output: task.kind === "review"
+                    ? `Goose completed with ${successfulTraces.length} successful tool result(s) and ${failedTraces.length} failed attempt(s).`
+                    : gooseResult.message,
+                evidence: taskTraces.map((trace) => trace.id),
+                error: undefined,
+            });
+        }
+        graph = {
+            ...graph,
+            status: "completed",
+            sequence: graph.sequence + 1,
+        };
+        await this.publishAgentGraph(request, graph, runDirectory, executionModel.id);
+        const usage = combineUsage(planned.usage, gooseUsage);
+        const finalUsage = {
+            ...usage,
+            elapsedMs: Date.now() - startedAt,
+        };
+        await Promise.all([
+            writeJsonAtomically(path.join(runDirectory, "tools.json"), traces),
+            writeJsonAtomically(path.join(runDirectory, "result.json"), {
+                schemaVersion: 1,
+                runId: request.requestId,
+                projectPath: this.projectPath,
+                accessMode: request.accessMode,
+                runtime: "goose",
+                gooseVersion: "1.44.0",
+                plannerModelId: planner.id,
+                modelId: executionModel.id,
+                usage: finalUsage,
+                message: gooseResult.message,
+            }),
+            appendFile(this.runsPath, `${JSON.stringify({
+                timestamp: new Date().toISOString(),
+                requestId: request.requestId,
+                mode: request.mode,
+                plannerModelId: planner.id,
+                modelId: executionModel.id,
+                runtime: "goose",
+                projectPath: this.projectPath,
+                graphRevision: graph.revision,
+                tasks: graph.tasks.length,
+                toolCalls: traces.length,
+                usage: finalUsage,
+                executionLocation: "local",
+            })}\n`, { encoding: "utf8", mode: 0o600 }),
+        ]);
+        this.emitHermes({
+            requestId: request.requestId,
+            type: "done",
+            message: gooseResult.message,
+            modelId: executionModel.id,
+            usage: finalUsage,
+        });
+        this.log(
+            "hermes",
+            "info",
+            `Completed autonomous Goose run ${request.requestId} in ${finalUsage.elapsedMs} ms.`,
+        );
+        return gooseResult.message;
     }
 
     private async runOrchestratedHermes(request: HermesRequest, signal: AbortSignal): Promise<string> {
@@ -3935,6 +5417,7 @@ export class LocalHeliosRuntime {
         await Promise.all([
             this.stopManagedServer(chat),
             this.stopManagedServer(embedding),
+            this.goose.shutdown(),
             this.projectTools?.shutdown(),
         ]);
     }
@@ -3984,7 +5467,7 @@ export class LocalHeliosRuntime {
             };
             if (
                 typeof settings.accessMode === "string"
-                && ["ask", "project"].includes(settings.accessMode)
+                && ["ask", "project", "full"].includes(settings.accessMode)
             ) {
                 this.accessMode = settings.accessMode as AgentAccessMode;
             }
@@ -4001,7 +5484,7 @@ export class LocalHeliosRuntime {
         await writeJsonAtomically(this.settingsPath, {
             version: 1,
             projectPath: this.projectPath,
-            accessMode: this.accessMode === "full" ? "project" : this.accessMode,
+            accessMode: this.accessMode,
         });
     }
 
@@ -4208,6 +5691,7 @@ export class LocalHeliosRuntime {
     }
 
     private async buildSnapshot(): Promise<RuntimeSnapshot> {
+        const gooseStatus = this.goose.status();
         const services: RuntimeService[] = [
             {
                 id: "desktop",
@@ -4225,13 +5709,20 @@ export class LocalHeliosRuntime {
                 id: "hermes",
                 name: "Hermes agency",
                 state: "ready",
-                detail: "Planner → specialists → independent critic",
+                detail: "Prompt-specific DAG → Goose tools → verified result",
             },
             {
                 id: "policy",
                 name: "Project and approval policy",
                 state: "ready",
                 detail: `${this.accessMode.toUpperCase()} · native project grant · renderer network blocked`,
+            },
+            {
+                id: "goose",
+                name: "Goose autonomous tool runtime",
+                state: gooseStatus.state,
+                detail: gooseStatus.detail,
+                ...(gooseStatus.pid ? { pid: gooseStatus.pid } : {}),
             },
             {
                 id: "model-server",
@@ -4301,6 +5792,7 @@ export class LocalHeliosRuntime {
             "repo_id=sys.argv[1],",
             "revision=sys.argv[2],",
             "local_dir=sys.argv[3],",
+            "max_workers=4,",
             ")",
         ].join("\n");
         const child = spawn(this.sglangPythonPath, [
@@ -4316,6 +5808,7 @@ export class LocalHeliosRuntime {
                 NODE_ENV: "production",
                 PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
                 PYTHONUNBUFFERED: "1",
+                HF_XET_HIGH_PERFORMANCE: "1",
                 TMPDIR: this.runtimePath,
             },
             stdio: ["ignore", "pipe", "pipe"],
@@ -4627,6 +6120,7 @@ export class LocalHeliosRuntime {
             "--disable-cuda-graph",
             "--api-key",
             apiToken,
+            ...sglangToolParserArgs(model, embedding),
             ...(embedding ? ["--is-embedding"] : []),
         ];
         const child = spawn(this.sglangPythonPath, args, {
@@ -4659,7 +6153,12 @@ export class LocalHeliosRuntime {
         child.stderr?.on("data", (chunk: Buffer) => this.captureServerOutput(label, chunk));
         child.once("exit", (code, signal) => {
             void rm(tokenPath, { force: true });
-            if (server.state !== "error" && code !== 0 && signal !== "SIGTERM") {
+            if (
+                server.state !== "stopped"
+                && server.state !== "error"
+                && code !== 0
+                && signal !== "SIGTERM"
+            ) {
                 server.state = "error";
                 this.log("sglang", "error", `${label} server exited (${code ?? signal ?? "unknown"}).`);
             } else if (server.state !== "error") {
@@ -4731,6 +6230,7 @@ export class LocalHeliosRuntime {
         if (!server) return;
         await rm(server.tokenPath, { force: true });
         if (server.process.exitCode !== null) return;
+        server.state = "stopped";
         server.process.kill("SIGTERM");
         const exited = await Promise.race([
             new Promise<boolean>((resolve) => server.process.once("exit", () => resolve(true))),

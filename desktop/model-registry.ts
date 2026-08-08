@@ -22,6 +22,8 @@ export type LocalModelDefinition = {
     }>;
 };
 
+export const GOOSE_EXECUTION_MODEL_ID = "hermes-goose-coder-7b";
+
 export const localModelRegistry: readonly LocalModelDefinition[] = [
     {
         id: "hermes-triage-0-6b",
@@ -72,6 +74,50 @@ export const localModelRegistry: readonly LocalModelDefinition[] = [
         ramGb: 3,
         contextTokens: 16_384,
         capabilities: ["code generation", "patches", "debugging", "tests"],
+        license: "Apache-2.0",
+    },
+    {
+        id: GOOSE_EXECUTION_MODEL_ID,
+        name: "Hermes Goose Coder 7B",
+        family: "Qwen2.5 Coder 7B Instruct",
+        role: "coder",
+        repository: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit",
+        revision: "019cc73c45c770444708a6dd8690c66243cc5c80",
+        artifactFormat: "mlx",
+        fileName: "hermes-goose-coder-7b-mlx",
+        sourceUrl: "https://huggingface.co/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit/tree/019cc73c45c770444708a6dd8690c66243cc5c80",
+        sha256: "4b743da77bb1363925e4160adec94a6b77cbb73ac93467a4da98c146482d4c28",
+        sizeBytes: 4_295_890_004,
+        ramGb: 9,
+        contextTokens: 16_384,
+        capabilities: [
+            "autonomous tool use",
+            "code generation",
+            "repository editing",
+            "test-driven verification",
+        ],
+        license: "Apache-2.0",
+    },
+    {
+        id: "hermes-goose-4b",
+        name: "Hermes Goose 4B",
+        family: "Qwen3 4B Instruct 2507",
+        role: "coder",
+        repository: "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+        revision: "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+        artifactFormat: "mlx",
+        fileName: "hermes-goose-4b-mlx",
+        sourceUrl: "https://huggingface.co/mlx-community/Qwen3-4B-Instruct-2507-4bit/tree/50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+        sha256: "dab064486e552b1ef0a16aa91738c00a43e576ebdc39f4b92776940abc7d0ee8",
+        sizeBytes: 2_278_972_236,
+        ramGb: 6,
+        contextTokens: 16_384,
+        capabilities: [
+            "autonomous tool use",
+            "code generation",
+            "repository editing",
+            "verification",
+        ],
         license: "Apache-2.0",
     },
 ];

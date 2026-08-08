@@ -131,12 +131,12 @@ function registerIpc(): void {
             const confirmation = mainWindow
                 ? await dialog.showMessageBox(mainWindow, {
                     type: "warning",
-                    buttons: ["Cancel", "Enable for this session"],
+                    buttons: ["Cancel", "Enable Full Access"],
                     defaultId: 0,
                     cancelId: 0,
                     title: "Enable Full Access?",
                     message: "Hermes will execute commands as your signed-in computer user without per-command approval.",
-                    detail: "This includes files outside the selected project, your inherited environment and credentials, desktop applications, network access, destructive changes, and external publishing. Operating-system protections still apply. Full Access resets when Helios restarts.",
+                    detail: "This includes files outside the selected project, your inherited environment and credentials, desktop applications, network access, destructive changes, and external publishing. Operating-system protections still apply. The setting remains active until you change it.",
                     noLink: true,
                 })
                 : { response: 0 };

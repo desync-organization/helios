@@ -176,7 +176,14 @@ export type AgentApprovalRequest = {
 export type RuntimeServiceState = "stopped" | "starting" | "ready" | "error";
 
 export type RuntimeService = {
-    id: "desktop" | "control-plane" | "hermes" | "policy" | "model-server" | "embedding-index";
+    id:
+        | "desktop"
+        | "control-plane"
+        | "hermes"
+        | "policy"
+        | "goose"
+        | "model-server"
+        | "embedding-index";
     name: string;
     state: RuntimeServiceState;
     detail: string;
