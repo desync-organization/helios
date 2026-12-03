@@ -20,6 +20,22 @@ The runtime never accepts GitHub or provider credentials. It returns schema-vers
 idempotent write-back intents to the control plane. Without `CONVEX_HTTP_URL`, it uses the
 in-memory control-plane adapter for independent development.
 
+## Tool registry and agent loop
+
+Tools are self-describing `ToolSpec` objects (`helios.tools.registry`): name, description, JSON-schema
+parameters, timeout, and an async handler. The registry validates arguments against the schema,
+enforces `ToolGrantPolicy` on every call, and emits `tool_invoked` / `tool_result` canonical events
+with redacted payloads. Built-ins: `repo:read`, `repo:list`, `workspace:write`, `command:test`,
+`command:cargo`, `scanner:local`, `research:proxy` (`helios.tools.definitions`). Allowed tools are
+derived from the agent catalog, not hardcoded; catalog grants without a registered implementation
+fail closed at startup.
+
+`helios.agency.loop.AgentLoop` provides the iterative tool-calling loop: a decision policy proposes a
+tool call or finish per iteration, the registry validates and executes it, and the transcript and
+budget are tracked until completion. The default policy is deterministic and performs no tool calls;
+model-backed policies plug in later without changing the loop. Experts receive the session-bound
+registry and their node grants via `ExpertContext.tools` / `ExpertContext.grants`.
+
 ## Agent reservoir
 
 `agents/baseline.yaml` is the single catalog used by the head planner, scheduler and `/roles` API.

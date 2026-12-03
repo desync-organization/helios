@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     llama_javascript_slm_url: str = "http://127.0.0.1:8087"
     helios_inference_mode: Literal["deterministic", "model"] = "deterministic"
     helios_fallback_url: str = "http://127.0.0.1:8787/inference/fallback"
+    helios_research_proxy_url: str = ""
     helios_adapter_manifest: Path = Path("./adapters/promoted/active.json")
     helios_agent_catalog: Path = Path("./agents/baseline.yaml")
     gemma_base_model_path: Path = Path("./models/gemma-3-1b-it-q4.gguf")

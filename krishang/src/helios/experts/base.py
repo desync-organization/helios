@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from helios.contracts import Artifact, ArtifactType, NormalizedTask, PlanNode
+from helios.tools.registry import ToolRegistry
 
 
 @dataclass(slots=True)
@@ -12,6 +13,8 @@ class ExpertContext:
     node: PlanNode
     upstream: list[Artifact]
     revision_notes: list[str]
+    tools: ToolRegistry | None = None
+    grants: frozenset[str] = frozenset()
 
 
 ExpertHandler = Callable[[ExpertContext], Awaitable[dict[str, Any]]]

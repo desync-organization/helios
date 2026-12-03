@@ -12,6 +12,7 @@ from helios.control_plane.local_cache import LocalRunCache
 from helios.experts import ExpertContext, ExpertHandler
 from helios.ids import new_id
 from helios.security.redaction import redact
+from helios.tools.registry import ToolRegistry
 from helios.workspace import ArtifactStore
 
 from .budgets import BudgetExceeded, enforce_usage
@@ -35,7 +36,8 @@ class Scheduler:
     def __init__(self, *, control_plane: ControlPlane, artifact_store: ArtifactStore,
                  experts: dict[str, ExpertHandler], max_parallel: int = 3,
                  cache: LocalRunCache | None = None,
-                 reservoir: AgentReservoir | None = None) -> None:
+                 reservoir: AgentReservoir | None = None,
+                 tools: ToolRegistry | None = None) -> None:
         self.control_plane = control_plane
         self.artifact_store = artifact_store
         self.experts = experts
@@ -43,6 +45,7 @@ class Scheduler:
         self.event_lock = asyncio.Lock()
         self.cache = cache
         self.reservoir = reservoir
+        self.tools = tools
         self.head_validator = HeadOrchestratorValidator()
         self.sequence = 0
 
@@ -86,10 +89,18 @@ class Scheduler:
             events.append(spawn_event)
         events.append(await self._event("plan_node_started", task, run_id,
                                         {"nodeId": node.node_id, "agent": node.expert}, span.span_id))
+        session = None
+        grants = frozenset(node.tool_grants)
+        if self.tools is not None:
+            async def emit_tool_event(event_type: str, payload: dict[str, Any]):
+                await self._event(event_type, task, run_id, payload, span.span_id)
+
+            session = self.tools.with_emitter(emit_tool_event)
         try:
             async with self.semaphore:
                 content = await asyncio.wait_for(
-                    handler(ExpertContext(task=task, run_id=run_id, node=node, upstream=upstream, revision_notes=revision_notes)),
+                    handler(ExpertContext(task=task, run_id=run_id, node=node, upstream=upstream,
+                                          revision_notes=revision_notes, tools=session, grants=grants)),
                     timeout=node.budget.max_seconds,
                 )
             usage = content.pop("_usage", {"tokens": 0, "costUsd": 0})

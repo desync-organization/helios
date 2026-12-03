@@ -12,10 +12,12 @@ from helios.models import ModelManager, default_model_registry
 from helios.planning import PlanPolicy, Planner
 from helios.planning.model_generator import LlamaPlanGenerator
 from helios.scheduler import Scheduler
+from helios.tools.definitions import builtin_tool_specs
+from helios.tools.registry import ToolRegistry
 from helios.workspace import ArtifactStore, RepositoryNamespace, prepare_repository_build
 
 
-DEFAULT_TOOLS = {"repo:read", "workspace:write", "command:test", "command:cargo", "scanner:local", "research:proxy"}
+CATALOG_ONLY_TOOLS = frozenset()
 
 
 class HeliosRuntime:
@@ -47,11 +49,31 @@ class HeliosRuntime:
             snapshot_path=self.settings.helios_workspace_root / "agent-reservoir.json",
         )
         self.experts = self.reservoir.handlers()
+        allowed_tools = self.catalog_tool_grants()
         self.plan_policy = PlanPolicy(registered_experts=self.reservoir.executable_names(),
-                                      allowed_tools=DEFAULT_TOOLS,
+                                      allowed_tools=allowed_tools,
                                       agent_catalog=self.reservoir.planner_catalog())
         generator = LlamaPlanGenerator(self.model_manager) if self.settings.helios_inference_mode == "model" else None
         self.planner = Planner(self.plan_policy, generator, self.reservoir.planner_catalog)
+
+    def catalog_tool_grants(self) -> set[str]:
+        grants: set[str] = set()
+        for definition in self.reservoir.list():
+            grants.update(definition.tools)
+        unknown = grants - CATALOG_ONLY_TOOLS - {spec.name for spec in builtin_tool_specs(
+            self.settings.helios_workspace_root,
+            research_proxy_url=self.settings.helios_research_proxy_url or None,
+        )}
+        if unknown:
+            raise ValueError(f"agent catalog grants have no registered tool implementation: {sorted(unknown)}")
+        return grants
+
+    def build_tool_registry(self, workspace_root) -> ToolRegistry:
+        registry = ToolRegistry()
+        for spec in builtin_tool_specs(workspace_root,
+                                       research_proxy_url=self.settings.helios_research_proxy_url or None):
+            registry.register(spec)
+        return registry
 
     def reload_reservoir(self) -> dict[str, Any]:
         if self._active_execution_count:
@@ -103,7 +125,8 @@ class HeliosRuntime:
             await self.control_plane.emit_event(event)
         scheduler = Scheduler(control_plane=self.control_plane, artifact_store=ArtifactStore(namespace.artifacts),
                               experts=self.experts, max_parallel=self.settings.helios_max_parallel_nodes,
-                              cache=LocalRunCache(namespace.root / "state"), reservoir=self.reservoir)
+                              cache=LocalRunCache(namespace.root / "state"), reservoir=self.reservoir,
+                              tools=self.build_tool_registry(namespace.root))
         execution = asyncio.create_task(
             scheduler.execute(task, plan, lease.lease_id, run_id=task.metadata.get("resumeRunId")),
             name=f"helios-run-{task.task_id}",
@@ -125,6 +148,7 @@ class HeliosRuntime:
         self.active_runs[task.task_id] = result.run_id
         self.experts = self.reservoir.handlers()
         self.plan_policy.registered_experts = self.reservoir.executable_names()
+        self.plan_policy.allowed_tools = self.catalog_tool_grants()
         self.plan_policy.agent_catalog = self.reservoir.planner_catalog()
         return True
 
