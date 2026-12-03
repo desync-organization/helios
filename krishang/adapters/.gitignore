@@ -1,8 +1,0 @@
-*.gguf
-*.safetensors
-*.bin
-*.pt
-*.pth
-!promoted/
-!promoted/README.md
-

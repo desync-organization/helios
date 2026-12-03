@@ -1,2 +1,0 @@
-"""Deterministic demo fixtures."""
-
